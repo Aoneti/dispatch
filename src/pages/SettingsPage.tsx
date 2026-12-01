@@ -47,7 +47,14 @@ import { downloadFile, formatNumber, formatRelative, pluralRu } from "../lib/uti
 
 type TestState =
   | { kind: "idle" }
-  | { kind: "ok"; latencyMs: number; model: string; structuredMode?: StructuredOutputMode }
+  | {
+      kind: "ok";
+      latencyMs: number;
+      model: string;
+      /** Адрес, для которого пройдена проверка (для Ollama). */
+      baseUrl?: string;
+      structuredMode?: StructuredOutputMode;
+    }
   | { kind: "error"; errorKind: AIErrorKind; message: string; technical?: string };
 
 function UsageSummaryBlock({
@@ -343,37 +350,58 @@ export function SettingsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings.activeProvider]);
 
-  const handleSaveOllamaUrl = () => {
+  const OLLAMA_URL_ERROR =
+    "Разрешены только локальные адреса http://127.0.0.1 и http://localhost с любым портом, например http://127.0.0.1:11434.";
+
+  // Единая точка сохранения адреса Ollama. Возвращает сохранённый адрес или null, если введённый адрес недопустим.
+  // Тест, список моделей и генерация всегда используют именно этот сохранённый адрес.
+  // Смена адреса сбрасывает прежнюю проверку (в store и в локальном состоянии).
+  const commitOllamaUrl = (): string | null => {
     const normalized = normalizeOllamaBaseUrl(ollamaUrlInput);
     if (!normalized) {
-      setOllamaUrlError(
-        "Разрешены только локальные адреса: 127.0.0.1, localhost или [::1], например http://127.0.0.1:11434."
-      );
-      return;
+      setOllamaUrlError(OLLAMA_URL_ERROR);
+      return null;
     }
     setOllamaUrlError(null);
     setOllamaUrlInput(normalized);
     if (normalized !== settings.ollamaBaseUrl) {
-      updateSettings({
-        ollamaBaseUrl: normalized,
-        ollamaLastTestedAt: null,
-        ollamaTestedModel: null,
-      });
+      updateSettings({ ollamaBaseUrl: normalized });
       setOllamaTestState({ kind: "idle" });
+      setOllamaModels(null);
+      setOllamaListError(null);
     }
+    return normalized;
+  };
+
+  const handleSaveOllamaUrl = () => {
+    const normalized = commitOllamaUrl();
+    if (!normalized) return;
+    void refreshOllamaModels(normalized, true);
+  };
+
+  const handleRefreshOllamaModels = () => {
+    const normalized = commitOllamaUrl();
+    if (!normalized) return;
     void refreshOllamaModels(normalized, true);
   };
 
   const handleSelectOllamaModel = (nextModel: string) => {
-    updateSettings({ ollamaModel: nextModel, ollamaLastTestedAt: null, ollamaTestedModel: null });
+    updateSettings({
+      ollamaModel: nextModel,
+      ollamaLastTestedAt: null,
+      ollamaTestedModel: null,
+      ollamaTestedBaseUrl: null,
+    });
     setOllamaTestState({ kind: "idle" });
   };
 
   // Полная проверка Ollama: API, список моделей, наличие модели, тестовый /api/chat с JSON Schema и валидация.
-  // Выполняется только по нажатию кнопки.
+  // Выполняется только по нажатию кнопки. Если адрес в поле ещё не сохранён, он сохраняется перед проверкой,
+  // поэтому проверенный и используемый при генерации адрес всегда совпадают.
   const handleTestOllama = async () => {
     if (ollamaTesting) return;
-    const baseUrl = normalizeOllamaBaseUrl(ollamaUrlInput) || settings.ollamaBaseUrl;
+    const baseUrl = commitOllamaUrl();
+    if (!baseUrl) return;
     const targetModel = settings.ollamaModel;
     setOllamaTesting(true);
     setOllamaTestState({ kind: "idle" });
@@ -388,13 +416,18 @@ export function SettingsPage() {
         kind: "ok",
         latencyMs: result.latencyMs,
         model: targetModel,
+        baseUrl,
         structuredMode: result.structuredMode,
       });
-      updateSettings({ ollamaLastTestedAt: Date.now(), ollamaTestedModel: targetModel });
+      updateSettings({
+        ollamaLastTestedAt: Date.now(),
+        ollamaTestedModel: targetModel,
+        ollamaTestedBaseUrl: baseUrl,
+      });
       setOllamaListError(null);
       notify({
         title: "Ollama подключена",
-        description: `Модель ${targetModel} вернула структурированный JSON за ${result.latencyMs} мс.`,
+        description: `Модель ${targetModel} вернула структурированный JSON за ${result.latencyMs} мс (${baseUrl}).`,
         variant: "success",
       });
       void refreshOllamaModels(baseUrl, false);
@@ -489,10 +522,18 @@ export function SettingsPage() {
         ? settings.groqModel
         : GEMINI_MODEL;
 
+  // Адрес в поле отличается от сохранённого: проверка и генерация используют сохранённый адрес.
+  const ollamaUrlUnsaved = (normalizeOllamaBaseUrl(ollamaUrlInput) ?? ollamaUrlInput.trim()) !== settings.ollamaBaseUrl;
+  // «Подключён» — только если проверка пройдена именно для сохранённого адреса и выбранной модели.
   const ollamaVerified =
     Boolean(settings.ollamaModel) &&
-    ((settings.ollamaLastTestedAt !== null && settings.ollamaTestedModel === settings.ollamaModel) ||
-      (ollamaTestState.kind === "ok" && ollamaTestState.model === settings.ollamaModel));
+    !ollamaUrlUnsaved &&
+    ((settings.ollamaLastTestedAt !== null &&
+      settings.ollamaTestedModel === settings.ollamaModel &&
+      settings.ollamaTestedBaseUrl === settings.ollamaBaseUrl) ||
+      (ollamaTestState.kind === "ok" &&
+        ollamaTestState.model === settings.ollamaModel &&
+        ollamaTestState.baseUrl === settings.ollamaBaseUrl));
   const ollamaModelMissing =
     ollamaModels !== null &&
     Boolean(settings.ollamaModel) &&
@@ -520,8 +561,9 @@ export function SettingsPage() {
       return <Badge tone="rose">{ollamaErrorBadgeLabel(ollamaListError.errorKind)}</Badge>;
     }
     if (ollamaModelMissing) return <Badge tone="rose">Модель не найдена</Badge>;
+    if (ollamaUrlUnsaved) return <Badge tone="amber">Адрес не сохранён</Badge>;
     if (ollamaVerified) return <Badge tone="moss">Подключён</Badge>;
-    if (settings.ollamaModel) return <Badge tone="amber">Модель выбрана</Badge>;
+    if (settings.ollamaModel) return <Badge tone="amber">Не проверено</Badge>;
     return <Badge tone="neutral">Модель не выбрана</Badge>;
   };
 
@@ -1109,7 +1151,9 @@ export function SettingsPage() {
             hint={
               <>
                 По умолчанию <span className="font-mono text-[11px]">{OLLAMA_DEFAULT_URL}</span>.
-                Допустимы только локальные адреса: 127.0.0.1, localhost, [::1].
+                Допустимы только <span className="font-mono text-[11px]">http://127.0.0.1</span> и{" "}
+                <span className="font-mono text-[11px]">http://localhost</span> (любой порт): ровно
+                то, что разрешено расширению в Chrome. Проверка и генерация используют сохранённый адрес.
               </>
             }
           >
@@ -1135,11 +1179,7 @@ export function SettingsPage() {
                 variant="secondary"
                 size="sm"
                 onClick={handleSaveOllamaUrl}
-                disabled={
-                  !ollamaUrlInput.trim() ||
-                  (normalizeOllamaBaseUrl(ollamaUrlInput) === settings.ollamaBaseUrl &&
-                    ollamaUrlInput.trim() === settings.ollamaBaseUrl)
-                }
+                disabled={!ollamaUrlInput.trim() || !ollamaUrlUnsaved}
                 icon={<Save size={13} />}
               >
                 Сохранить адрес
@@ -1209,7 +1249,7 @@ export function SettingsPage() {
                 variant="secondary"
                 size="sm"
                 loading={ollamaLoadingModels}
-                onClick={() => void refreshOllamaModels(settings.ollamaBaseUrl, true)}
+                onClick={handleRefreshOllamaModels}
                 icon={<RefreshCw size={13} />}
               >
                 Обновить список моделей
@@ -1266,6 +1306,8 @@ export function SettingsPage() {
             )}
             {settings.ollamaLastTestedAt &&
               settings.ollamaTestedModel === settings.ollamaModel &&
+              settings.ollamaTestedBaseUrl === settings.ollamaBaseUrl &&
+              !ollamaUrlUnsaved &&
               ollamaTestState.kind === "idle" &&
               !ollamaTesting && (
                 <span className="ml-auto text-[11px] text-faint">
@@ -1274,11 +1316,13 @@ export function SettingsPage() {
               )}
           </div>
 
-          {ollamaTestState.kind === "ok" && (
+          {ollamaTestState.kind === "ok" &&
+            !ollamaUrlUnsaved &&
+            ollamaTestState.baseUrl === settings.ollamaBaseUrl && (
             <div className="anim-rise flex items-start gap-2 rounded-[6px] border border-moss/30 bg-moss-soft/50 p-3 text-[12px]">
               <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-moss" />
               <div>
-                <p className="font-medium text-ink">Подключено</p>
+                <p className="font-medium text-ink">Подключено: {ollamaTestState.baseUrl}</p>
                 <p className="mt-0.5 text-[11.5px] leading-relaxed text-muted">
                   Ollama доступна, модель <span className="font-mono">{ollamaTestState.model}</span>{" "}
                   установлена и вернула структурированный JSON (формат по JSON Schema), который
@@ -1384,8 +1428,8 @@ export function SettingsPage() {
               <span className="font-mono">temperature 0.2</span>,{" "}
               <span className="font-mono">num_ctx 8192</span>,{" "}
               <span className="font-mono">num_predict 2048</span>; режим рассуждений (thinking)
-              отключён. Длинные статьи передаются модели не полностью (первые ~8 000 символов), о
-              чём Dispatch предупреждает в черновике. При ошибке автоматического переключения на
+              отключён. Длинные статьи передаются модели не полностью (первые ~8 000 символов):
+              Dispatch предупреждает об этом перед генерацией и в готовом черновике. При ошибке автоматического переключения на
               Gemini или Groq нет.
             </p>
           </div>

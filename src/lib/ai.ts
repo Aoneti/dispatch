@@ -52,10 +52,7 @@ export function testProviderConnection(options: {
   return testGeminiConnection(options.apiKey);
 }
 
-function dispatchSinglePost(
-  format: DraftFormat,
-  options: DispatchedGenerateOptions
-): Promise<GeneratePostResult> {
+function runProvider(format: DraftFormat, options: DispatchedGenerateOptions): Promise<GeneratePostResult> {
   if (options.provider === "ollama") {
     return generateOllamaPost(format, {
       baseUrl: options.baseUrl || "",
@@ -77,10 +74,33 @@ function dispatchSinglePost(
   });
 }
 
+async function dispatchSinglePost(
+  format: DraftFormat,
+  options: DispatchedGenerateOptions
+): Promise<GeneratePostResult> {
+  try {
+    return await runProvider(format, options);
+  } catch (error) {
+    // Gemini и Ollama сами повторяют запрос при невалидном ответе. Groq возвращает ошибку сразу,
+    // поэтому нарушение редакционных правил (например, точка с запятой) получает один повтор здесь.
+    // Текст ответа при этом не правится: возвращается только повторная генерация либо понятная ошибка.
+    if (
+      options.provider === "groq" &&
+      error instanceof AIProviderError &&
+      error.errorCode === "editorial_rule" &&
+      !options.signal?.aborted
+    ) {
+      return runProvider(format, options);
+    }
+    throw error;
+  }
+}
+
 /**
- * Генерирует исключительно короткий пост для X (1–2 предложения, ~200–280 символов)
- * через выбранного пользователем провайдера (Google Gemini, Groq или локальную Ollama).
- * Никакого автоматического переключения между провайдерами нет.
+ * Генерирует короткую новостную публикацию в стиле Telegram-канала СМИ (главное событие и самые
+ * важные подробности, 1–2 небольших абзаца) через выбранного пользователем провайдера
+ * (Google Gemini, Groq или локальную Ollama). Редакционные правила едины для всех провайдеров.
+ * Никакого автоматического переключения между провайдерами и никакой автоматической отправки нет.
  */
 export function generateShortPost(
   options: DispatchedGenerateOptions
@@ -92,9 +112,9 @@ export function generateShortPost(
 }
 
 /**
- * Генерирует исключительно расширенный пост для X (3–5 предложений, ~450–550 символов)
+ * Генерирует расширенную новостную публикацию (2–4 абзаца, больше конкретики из статьи)
  * через выбранного пользователем провайдера (Google Gemini, Groq или локальную Ollama).
- * Никакого автоматического переключения между провайдерами нет.
+ * Это самостоятельная публикация, а не растянутая короткая версия.
  */
 export function generateLongPost(
   options: DispatchedGenerateOptions

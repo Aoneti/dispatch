@@ -90,6 +90,63 @@ export function formatDayLabel(timestamp: number) {
   }).format(timestamp);
 }
 
+export const DATE_UNKNOWN_LABEL = "Дата не указана";
+
+type DatedArticle = {
+  id?: string;
+  publishedAt: number;
+  publishedAtUnknown?: boolean;
+  fetchedAt?: number;
+  feedOrder?: number;
+};
+
+/** true, если у публикации есть распознанная дата. */
+export function hasPublishedDate(article: DatedArticle) {
+  return !article.publishedAtUnknown && Number.isFinite(article.publishedAt) && article.publishedAt > 0;
+}
+
+export function formatArticleDate(article: DatedArticle) {
+  return hasPublishedDate(article) ? formatDate(article.publishedAt) : DATE_UNKNOWN_LABEL;
+}
+
+/** Время для строки списка; для публикаций без даты время не показывается. */
+export function formatArticleTime(article: DatedArticle) {
+  return hasPublishedDate(article) ? formatTime(article.publishedAt) : "";
+}
+
+export function articleDayLabel(article: DatedArticle) {
+  return hasPublishedDate(article) ? formatDayLabel(article.publishedAt) : DATE_UNKNOWN_LABEL;
+}
+
+/**
+ * Предсказуемая сортировка: публикации с датой упорядочены по дате, публикации без даты
+ * всегда идут после них (в любом направлении) и между собой — в порядке получения и позиции в ленте.
+ */
+export function compareArticlesByDate(a: DatedArticle, b: DatedArticle, order: "newest" | "oldest") {
+  const aKnown = hasPublishedDate(a);
+  const bKnown = hasPublishedDate(b);
+  if (aKnown && bKnown) {
+    if (a.publishedAt !== b.publishedAt) {
+      return order === "newest" ? b.publishedAt - a.publishedAt : a.publishedAt - b.publishedAt;
+    }
+  } else if (aKnown !== bKnown) {
+    return aKnown ? -1 : 1;
+  } else {
+    const af = a.fetchedAt ?? 0;
+    const bf = b.fetchedAt ?? 0;
+    if (af !== bf) return order === "newest" ? bf - af : af - bf;
+  }
+  const ao = a.feedOrder ?? 0;
+  const bo = b.feedOrder ?? 0;
+  if (ao !== bo) return order === "newest" ? ao - bo : bo - ao;
+  return (a.id ?? "").localeCompare(b.id ?? "");
+}
+
+/** Момент, от которого считается возраст публикации (для очистки): дата публикации или время получения. */
+export function articleAgeTimestamp(article: DatedArticle) {
+  return hasPublishedDate(article) ? article.publishedAt : article.fetchedAt ?? Date.now();
+}
+
 export function initials(name: string) {
   const clean = name.replace(/^the\s+/i, "").trim();
   const parts = clean.split(/[\s-]+/).filter(Boolean);

@@ -34,8 +34,29 @@ export interface Source {
   feedItemCount?: number;
   /** Ссылка на более старую страницу ленты (RFC 5005: next / prev-archive), если издатель её отдаёт. */
   nextOlderPage?: string;
+  /**
+   * Ссылка на «следующую» страницу, которую отдала первая страница ленты при последнем обновлении.
+   * Позволяет не откатывать курсор загрузки архива назад, если ссылка на старые публикации не изменилась.
+   */
+  firstPageNextLink?: string;
   etag?: string;
   lastModified?: string;
+  /** Время последней попытки обновления (успешной или нет). lastSyncAt — только последнее УСПЕШНОЕ обновление. */
+  lastAttemptAt?: number;
+  /** Время последней ошибки обновления. */
+  lastErrorAt?: number;
+  /** Код последней ошибки: network, timeout, http, unsupported_format, empty, permission и т. п. */
+  lastErrorCode?: string;
+  /** HTTP-статус последней ошибки, если сервер ответил. */
+  lastHttpStatus?: number;
+  /** Диагностика последней ошибки: статус, тип содержимого, итоговый адрес, этап, на котором произошёл сбой. */
+  lastDiagnostics?: string;
+  /** Сколько попыток обновления подряд завершились ошибкой. */
+  consecutiveFailures?: number;
+  /** Не обновлять автоматически до этого времени (Retry-After или экспоненциальная пауза после временной ошибки). */
+  retryAfterAt?: number;
+  /** Сколько публикаций последнего обновления пропущено как дубликаты уже загруженных из ДРУГИХ источников. */
+  crossDuplicatesSkipped?: number;
 }
 
 export interface Article {
@@ -60,6 +81,11 @@ export interface Article {
   savedAt: number | null;
   /** Стабильная позиция в исходной ленте, используется если дата публикации неизвестна. */
   feedOrder: number;
+  /**
+   * true — в ленте нет даты публикации или она не распознана. publishedAt при этом равен 0
+   * и не используется для отображения. Необязательное поле: у прежних записей оно отсутствует.
+   */
+  publishedAtUnknown?: boolean;
 }
 
 export type DraftFormat = "short" | "long";
@@ -121,7 +147,7 @@ export interface Settings {
   privacyAcknowledged: boolean;
   /** Отдельное подтверждение передачи текста статьи в Groq. */
   groqPrivacyAcknowledged: boolean;
-  /** Адрес локального сервера Ollama (только loopback: 127.0.0.1, localhost, [::1]). Ключ не требуется. */
+  /** Адрес локального сервера Ollama (только http://127.0.0.1 или http://localhost, как в host_permissions манифеста). Ключ не требуется. */
   ollamaBaseUrl: string;
   /** Имя выбранной установленной модели Ollama (пустая строка — модель ещё не выбрана). */
   ollamaModel: string;
@@ -143,6 +169,8 @@ export interface Settings {
   ollamaLastTestedAt: number | null;
   /** Модель Ollama, для которой успешно прошла последняя проверка. */
   ollamaTestedModel: string | null;
+  /** Адрес сервера Ollama, для которого успешно прошла последняя проверка. Статус «Подключён» действует только для него. */
+  ollamaTestedBaseUrl: string | null;
   lastSyncAllAt: number | null;
   geminiUsage: AIUsageStats;
   groqUsage: AIUsageStats;
@@ -161,7 +189,9 @@ export interface ParsedFeedItem {
   title: string;
   link: string;
   guid: string;
+  /** 0, если дата в ленте отсутствует или не распознана (см. publishedAtUnknown). */
   publishedAt: number;
+  publishedAtUnknown?: boolean;
   author: string;
   excerpt: string;
   contentHtml: string;
@@ -291,6 +321,7 @@ export const DEFAULT_SETTINGS: Settings = {
   groqTestedModel: null,
   ollamaLastTestedAt: null,
   ollamaTestedModel: null,
+  ollamaTestedBaseUrl: null,
   lastSyncAllAt: null,
   geminiUsage: { ...DEFAULT_AI_USAGE },
   groqUsage: { ...DEFAULT_AI_USAGE },

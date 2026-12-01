@@ -42,7 +42,7 @@ function Brand() {
           Dispatch
         </div>
         <div className="mt-[3px] font-mono text-[8.5px] uppercase leading-none tracking-[0.1em] text-faint">
-          RSS в X
+          RSS · редакция
         </div>
       </div>
     </div>

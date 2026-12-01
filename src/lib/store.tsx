@@ -49,7 +49,7 @@ import {
   SCHEMA_VERSION,
 } from "./types";
 import { normalizeOllamaBaseUrl } from "./ollama";
-import { charCount, pluralRu, sanitizeHtml, uid } from "./utils";
+import { articleAgeTimestamp, charCount, pluralRu, sanitizeHtml, uid } from "./utils";
 
 const WORKSPACE_KEY = "dispatch.workspace.v1";
 const WORKSPACE_SAVED_AT_KEY = "dispatch.workspace.savedAt.v1";
@@ -135,6 +135,44 @@ function persistGroqApiKey(key: string) {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function optionalNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function optionalString(value: unknown, max = 2_000): string | undefined {
+  return typeof value === "string" && value.trim() ? value.slice(0, max) : undefined;
+}
+
+function optionalHttpUrl(value: unknown): string | undefined {
+  return typeof value === "string" && /^https?:\/\//i.test(value.trim()) ? value.trim() : undefined;
+}
+
+/** Сбрасывает всё, что относится к прежнему адресу ленты (ETag, пагинацию, счётчики, ошибки). */
+function resetFeedMetadata(source: Source): Source {
+  const {
+    etag: _etag,
+    lastModified: _lastModified,
+    nextOlderPage: _nextOlderPage,
+    firstPageNextLink: _firstPageNextLink,
+    feedItemCount: _feedItemCount,
+    lastAttemptAt: _lastAttemptAt,
+    lastErrorAt: _lastErrorAt,
+    lastErrorCode: _lastErrorCode,
+    lastHttpStatus: _lastHttpStatus,
+    lastDiagnostics: _lastDiagnostics,
+    consecutiveFailures: _consecutiveFailures,
+    retryAfterAt: _retryAfterAt,
+    crossDuplicatesSkipped: _crossDuplicatesSkipped,
+    ...rest
+  } = source;
+  return { ...rest, status: "unknown", lastError: null, lastSyncAt: null };
+}
+
+/** Пауза автоматических повторов после временной ошибки: 5 мин, 10 мин, 20 мин … максимум 2 часа. */
+function backoffMs(failures: number) {
+  return Math.min(5 * 60_000 * 2 ** Math.max(0, failures - 1), 2 * 3_600_000);
 }
 
 function asStringArray(value: unknown, limit = 10): string[] {
@@ -242,8 +280,20 @@ export function migrateWorkspaceData(
       lastError: typeof item.lastError === "string" ? item.lastError : null,
       status,
       articleCount: 0,
+      feedItemCount: optionalNumber(item.feedItemCount),
+      // Ссылка на архив ленты обязана переживать перезапуск расширения.
+      nextOlderPage: optionalHttpUrl(item.nextOlderPage),
+      firstPageNextLink: optionalHttpUrl(item.firstPageNextLink),
       etag: typeof item.etag === "string" ? item.etag : undefined,
       lastModified: typeof item.lastModified === "string" ? item.lastModified : undefined,
+      lastAttemptAt: optionalNumber(item.lastAttemptAt),
+      lastErrorAt: optionalNumber(item.lastErrorAt),
+      lastErrorCode: optionalString(item.lastErrorCode, 60),
+      lastHttpStatus: optionalNumber(item.lastHttpStatus),
+      lastDiagnostics: optionalString(item.lastDiagnostics),
+      consecutiveFailures: optionalNumber(item.consecutiveFailures),
+      retryAfterAt: options.isImport ? undefined : optionalNumber(item.retryAfterAt),
+      crossDuplicatesSkipped: optionalNumber(item.crossDuplicatesSkipped),
     });
   }
 
@@ -268,6 +318,8 @@ export function migrateWorkspaceData(
       typeof item.readAt === "number" ? item.readAt : legacyIsRead ? (typeof item.publishedAt === "number" ? item.publishedAt : Date.now()) : null;
     const savedAt =
       typeof item.savedAt === "number" ? item.savedAt : legacyIsSaved ? Date.now() : null;
+    const dateUnknown =
+      item.publishedAtUnknown === true || typeof item.publishedAt !== "number" || !(item.publishedAt > 0);
     articles.push({
       id: item.id,
       sourceId,
@@ -278,7 +330,7 @@ export function migrateWorkspaceData(
       url: typeof item.url === "string" ? item.url : "",
       guid: typeof item.guid === "string" ? item.guid : "",
       author: typeof item.author === "string" ? item.author : "",
-      publishedAt: typeof item.publishedAt === "number" ? item.publishedAt : Date.now(),
+      publishedAt: dateUnknown ? 0 : (item.publishedAt as number),
       fetchedAt: typeof item.fetchedAt === "number" ? item.fetchedAt : Date.now(),
       excerpt: typeof item.excerpt === "string" ? item.excerpt : "",
       // Санитизация HTML при каждом чтении из хранилища — защита от старых повреждённых записей.
@@ -290,6 +342,7 @@ export function migrateWorkspaceData(
       readAt,
       savedAt,
       feedOrder: typeof item.feedOrder === "number" ? item.feedOrder : 0,
+      ...(dateUnknown ? { publishedAtUnknown: true } : {}),
     });
   }
 
@@ -403,7 +456,7 @@ export function migrateWorkspaceData(
     theme: normalizeTheme(rawSettings.theme),
     privacyAcknowledged: Boolean(rawSettings.privacyAcknowledged),
     groqPrivacyAcknowledged: Boolean(rawSettings.groqPrivacyAcknowledged),
-    // Адрес Ollama проходит проверку loopback и при импорте: чужой адрес заменяется адресом по умолчанию.
+    // Адрес Ollama проходит ту же проверку и при импорте: недопустимый адрес заменяется адресом по умолчанию.
     ollamaBaseUrl:
       (typeof rawSettings.ollamaBaseUrl === "string"
         ? normalizeOllamaBaseUrl(rawSettings.ollamaBaseUrl)
@@ -425,15 +478,32 @@ export function migrateWorkspaceData(
       typeof rawSettings.groqLastTestedAt === "number" ? rawSettings.groqLastTestedAt : null,
     groqTestedModel:
       typeof rawSettings.groqTestedModel === "string" ? rawSettings.groqTestedModel : null,
-    ollamaLastTestedAt:
-      typeof rawSettings.ollamaLastTestedAt === "number" ? rawSettings.ollamaLastTestedAt : null,
-    ollamaTestedModel:
-      typeof rawSettings.ollamaTestedModel === "string" ? rawSettings.ollamaTestedModel : null,
+    ollamaLastTestedAt: null,
+    ollamaTestedModel: null,
+    ollamaTestedBaseUrl: null,
     lastSyncAllAt: typeof rawSettings.lastSyncAllAt === "number" ? rawSettings.lastSyncAllAt : null,
     geminiUsage: normalizeUsageStats(rawSettings.geminiUsage),
     groqUsage: normalizeUsageStats(rawSettings.groqUsage),
     ollamaUsage: normalizeUsageStats(rawSettings.ollamaUsage),
   };
+
+  // Проверка Ollama действует только для конкретного адреса: без сохранённого проверенного адреса (старые данные)
+  // или при импорте с другого устройства статус «Подключён» не восстанавливается — нужна новая проверка.
+  const testedBaseUrl =
+    typeof rawSettings.ollamaTestedBaseUrl === "string"
+      ? normalizeOllamaBaseUrl(rawSettings.ollamaTestedBaseUrl)
+      : null;
+  if (
+    !options.isImport &&
+    testedBaseUrl &&
+    testedBaseUrl === settings.ollamaBaseUrl &&
+    typeof rawSettings.ollamaLastTestedAt === "number" &&
+    typeof rawSettings.ollamaTestedModel === "string"
+  ) {
+    settings.ollamaLastTestedAt = rawSettings.ollamaLastTestedAt;
+    settings.ollamaTestedModel = rawSettings.ollamaTestedModel;
+    settings.ollamaTestedBaseUrl = testedBaseUrl;
+  }
 
   if (rawSettings.model && rawSettings.model !== GEMINI_MODEL) {
     migrated = true;
@@ -492,7 +562,7 @@ export function buildExportPayload(data: WorkspaceData) {
   const { apiKey: _removedGemini, groqApiKey: _removedGroq, ...safeSettings } = data.settings;
   return JSON.stringify(
     {
-      app: "Dispatch — RSS в X",
+      app: "Dispatch — RSS-новости и редакционные публикации",
       exportVersion: 3,
       schemaVersion: SCHEMA_VERSION,
       exportedAt: new Date().toISOString(),
@@ -601,6 +671,8 @@ interface StoreContextValue {
   refreshAll: (fromUserGesture?: boolean) => Promise<void>;
   loadOlderArticles: (sourceId: string) => Promise<{ added: number; pagesFetched: number; finished: boolean }>;
   markRead: (id: string, read: boolean) => void;
+  /** Единая ручная логика для кнопки и клавиши R: непрочитанную — в прочитанные, прочитанную — в непрочитанные. */
+  toggleRead: (id: string) => void;
   toggleSaved: (id: string) => void;
   markAllReadInView: (articleIds: string[], label?: string) => void;
   markAllReadInSource: (sourceId: string) => void;
@@ -778,6 +850,28 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     };
   }, [data, hydrated, writeNow]);
 
+  // Немедленное сохранение при закрытии или сворачивании панели: отложенная запись (250 мс) не должна
+  // терять только что изменённые статусы прочтения. localStorage пишется синхронно и побеждает по savedAt.
+  useEffect(() => {
+    if (!hydrated) return;
+    const flush = () => {
+      if (persistTimer.current) {
+        window.clearTimeout(persistTimer.current);
+        persistTimer.current = null;
+      }
+      writeNow(dataRef.current);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") flush();
+    };
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [hydrated, writeNow]);
+
   // Восстановление API-ключей обоих провайдеров из chrome.storage.local (в контексте расширения).
   useEffect(() => {
     const local = extensionStorage();
@@ -853,6 +947,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             ? patch.groqModel
             : current.settings.groqModel
           : current.settings.groqModel;
+      // Адрес Ollama принимается только если он допустим (http://127.0.0.1 или http://localhost).
+      const nextOllamaUrl =
+        patch.ollamaBaseUrl !== undefined
+          ? normalizeOllamaBaseUrl(patch.ollamaBaseUrl) || current.settings.ollamaBaseUrl
+          : current.settings.ollamaBaseUrl;
+      const ollamaUrlChanged = nextOllamaUrl !== current.settings.ollamaBaseUrl;
       return {
         ...current,
         settings: {
@@ -860,11 +960,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           ...patch,
           model: GEMINI_MODEL,
           groqModel: nextGroqModel,
-          // Адрес Ollama принимается только если это loopback-адрес.
-          ollamaBaseUrl:
-            patch.ollamaBaseUrl !== undefined
-              ? normalizeOllamaBaseUrl(patch.ollamaBaseUrl) || current.settings.ollamaBaseUrl
-              : current.settings.ollamaBaseUrl,
+          ollamaBaseUrl: nextOllamaUrl,
+          // Смена адреса всегда сбрасывает прежнюю проверку: «Подключён» нельзя показывать для непроверенного адреса.
+          ...(ollamaUrlChanged
+            ? { ollamaLastTestedAt: null, ollamaTestedModel: null, ollamaTestedBaseUrl: null }
+            : {}),
         },
       };
     });
@@ -964,10 +1064,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       status: input.preview ? "ok" : "unknown",
       articleCount: 0,
       feedItemCount: input.preview ? input.preview.items.length : undefined,
+      // Ссылку на более старые публикации берём из проверенной ленты — иначе она терялась при добавлении.
+      nextOlderPage: input.preview?.nextOlderPage ?? undefined,
+      firstPageNextLink: input.preview?.nextOlderPage ?? undefined,
+      lastAttemptAt: input.preview ? Date.now() : undefined,
     };
 
+    const previewFetchedAt = Date.now();
     const previewArticles = input.preview
-      ? input.preview.items.slice(0, 80).map((item) => feedItemToArticle(item, baseSource))
+      ? input.preview.items
+          .slice(0, 80)
+          .map((item, index) => feedItemToArticle(item, baseSource, index, previewFetchedAt))
       : [];
 
     let addedCount = 0;
@@ -997,9 +1104,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const nextName = patch.name?.trim();
       return {
         ...current,
-        sources: current.sources.map((source) =>
-          source.id === id ? { ...source, ...patch, name: nextName || source.name, id: source.id } : source
-        ),
+        sources: current.sources.map((source) => {
+          if (source.id !== id) return source;
+          // Смена адреса ленты: метаданные прежней ленты (ETag, пагинация, счётчики, ошибки) больше недействительны.
+          const urlChanged = typeof patch.url === "string" && patch.url !== source.url;
+          const base = urlChanged ? resetFeedMetadata(source) : source;
+          return { ...base, ...patch, name: nextName || source.name, id: source.id };
+        }),
         articles: nextName
           ? current.articles.map((article) =>
               article.sourceId === id ? { ...article, sourceName: nextName } : article
@@ -1047,10 +1158,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const applySyncSuccess = useCallback(
-    (sourceId: string, result: Awaited<ReturnType<typeof syncSourceFeed>>) => {
+    (sourceId: string, result: Awaited<ReturnType<typeof syncSourceFeed>>, expectedUrl: string) => {
       setData((current) => {
         const source = current.sources.find((item) => item.id === sourceId);
-        if (!source) return current;
+        // Источник удалён или его адрес изменён во время загрузки — результат относится к прежней ленте.
+        if (!source || source.url !== expectedUrl) return current;
         const existingKeys = new Set(current.articles.flatMap((article) => articleDedupeKeys(article)));
         const fresh: Article[] = [];
         for (const article of result.articles) {
@@ -1060,37 +1172,77 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           fresh.push(article);
         }
         const nextArticles = [...fresh, ...current.articles];
+        const now = Date.now();
         return {
           ...current,
           articles: nextArticles,
-          sources: current.sources.map((item) =>
-            item.id === sourceId
-              ? {
-                  ...item,
-                  status: "ok",
-                  lastError: null,
-                  lastSyncAt: Date.now(),
-                  articleCount: nextArticles.filter((article) => article.sourceId === sourceId).length,
-                  feedItemCount: result.total,
-                  etag: result.etag ?? item.etag,
-                  lastModified: result.lastModified ?? item.lastModified,
-                }
-              : item
-          ),
+          sources: current.sources.map((item) => {
+            if (item.id !== sourceId) return item;
+            const next: Source = {
+              ...item,
+              status: "ok",
+              lastError: null,
+              lastSyncAt: now,
+              lastAttemptAt: now,
+              lastErrorAt: undefined,
+              lastErrorCode: undefined,
+              lastHttpStatus: undefined,
+              lastDiagnostics: undefined,
+              consecutiveFailures: undefined,
+              retryAfterAt: undefined,
+              articleCount: nextArticles.filter((article) => article.sourceId === sourceId).length,
+            };
+            // 304 Not Modified: данные ленты не менялись — ссылку на архив и остальные метаданные не трогаем.
+            if (result.notModified) return next;
+            next.feedItemCount = result.total;
+            next.etag = result.etag;
+            next.lastModified = result.lastModified;
+            next.crossDuplicatesSkipped = result.crossDuplicates;
+            const link = result.nextOlderPage;
+            if (link === null || link === undefined) {
+              // Успешный ответ без ссылки на старые публикации — устаревшее значение очищаем.
+              next.nextOlderPage = undefined;
+              next.firstPageNextLink = undefined;
+            } else {
+              // Если первая страница отдаёт ту же ссылку, курсор загрузки архива (в том числе «архив исчерпан»)
+              // сохраняется, иначе старые публикации загружались бы повторно.
+              next.nextOlderPage = item.firstPageNextLink === link ? item.nextOlderPage : link;
+              next.firstPageNextLink = link;
+            }
+            return next;
+          }),
         };
       });
     },
     []
   );
 
-  const applySyncError = useCallback((sourceId: string, error: unknown) => {
+  const applySyncError = useCallback((sourceId: string, error: unknown, expectedUrl?: string) => {
+    const now = Date.now();
     setData((current) => ({
       ...current,
-      sources: current.sources.map((source) =>
-        source.id === sourceId
-          ? { ...source, status: "error", lastError: syncErrorMessage(error) }
-          : source
-      ),
+      // Ранее загруженные публикации не затрагиваются: меняются только поля источника.
+      sources: current.sources.map((source) => {
+        if (source.id !== sourceId) return source;
+        if (expectedUrl !== undefined && source.url !== expectedUrl) return source;
+        const feedError = error instanceof FeedError ? error : null;
+        const failures = (source.consecutiveFailures ?? 0) + 1;
+        const retryAfterAt = feedError?.transient
+          ? now + (feedError.retryAfterMs && feedError.retryAfterMs > 0 ? feedError.retryAfterMs : backoffMs(failures))
+          : undefined;
+        return {
+          ...source,
+          status: "error",
+          lastError: syncErrorMessage(error),
+          lastAttemptAt: now,
+          lastErrorAt: now,
+          lastErrorCode: feedError?.code ?? "unknown",
+          lastHttpStatus: feedError?.status,
+          lastDiagnostics: feedError?.details,
+          consecutiveFailures: failures,
+          retryAfterAt,
+        };
+      }),
     }));
   }, []);
 
@@ -1100,13 +1252,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       // Атомарная защита: ref обновляется синхронно, поэтому два параллельных
       // вызова (например, ручное обновление во время «Обновить все») не пересекутся.
       if (!source || inFlightSourcesRef.current.has(id)) return false;
+      const requestedUrl = source.url;
 
       if (requestPermission) {
         const granted = await ensureHostAccess(source.url);
         if (!granted) {
           const err = new FeedError(
             "permission",
-            "Доступ к сайту источника не выдан. Разрешите доступ в окне Chrome, чтобы обновлять ленту."
+            "Доступ к сайту источника не выдан. Разрешите доступ в окне Chrome, чтобы обновлять ленту.",
+            { details: "Разрешение Chrome на доступ к домену не выдано" }
           );
           applySyncError(id, err);
           notify({ title: `Нет доступа к «${source.name}»`, description: err.message, variant: "warning" });
@@ -1126,21 +1280,27 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const startedAt = Date.now();
       try {
         const result = await syncSourceFeed(source, dataRef.current.articles);
-        applySyncSuccess(id, result);
+        const latest = dataRef.current.sources.find((item) => item.id === id);
+        if (!latest || latest.url !== requestedUrl) return false;
+        applySyncSuccess(id, result, requestedUrl);
         // Точный счётчик: считаем статьи, реально сохранённые после начала обновления.
         const addedCount = dataRef.current.articles.filter((article) => article.fetchedAt >= startedAt && article.sourceId === id).length;
+        const crossNote =
+          result.crossDuplicates > 0
+            ? ` ${pluralRu(result.crossDuplicates, "публикация уже есть", "публикации уже есть", "публикаций уже есть")} в ленте из других источников.`
+            : "";
         notify({
           title: result.notModified ? `«${source.name}»: новых статей нет` : `«${source.name}» обновлён`,
           description: result.notModified
             ? "Лента не изменилась с прошлого обновления."
             : addedCount > 0
-              ? `Добавлено: ${pluralRu(addedCount, "новая статья", "новые статьи", "новых статей")}.`
-              : "Новых публикаций нет, дубликаты пропущены.",
+              ? `Добавлено: ${pluralRu(addedCount, "новая статья", "новые статьи", "новых статей")}.${crossNote}`
+              : `Новых публикаций нет, дубликаты пропущены.${crossNote}`,
           variant: "success",
         });
         return true;
       } catch (error) {
-        applySyncError(id, error);
+        applySyncError(id, error, requestedUrl);
         notify({
           title: `Ошибка обновления «${source.name}»`,
           description: syncErrorMessage(error),
@@ -1160,7 +1320,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const refreshAll = useCallback(
     async (fromUserGesture = false) => {
       if (allRefreshRef.current) return;
-      const enabled = dataRef.current.sources.filter((source) => source.enabled);
+      const now = Date.now();
+      const allEnabled = dataRef.current.sources.filter((source) => source.enabled);
+      // Фоновое обновление уважает паузу после временных ошибок и Retry-After; ручное обновляет всё.
+      const enabled = fromUserGesture
+        ? allEnabled
+        : allEnabled.filter((source) => !source.retryAfterAt || source.retryAfterAt <= now);
       if (enabled.length === 0) {
         if (fromUserGesture) {
           notify({
@@ -1180,7 +1345,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setData((current) => ({
         ...current,
         sources: current.sources.map((source) =>
-          source.enabled ? { ...source, status: "syncing" } : source
+          enabled.some((entry) => entry.id === source.id) ? { ...source, status: "syncing" } : source
         ),
       }));
 
@@ -1190,10 +1355,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       await runWithConcurrency(enabled, FEED_CONCURRENCY, async (source) => {
         try {
           const result = await syncSourceFeed(source, dataRef.current.articles);
-          applySyncSuccess(source.id, result);
+          applySyncSuccess(source.id, result, source.url);
         } catch (error) {
           failedSources.push(source.name);
-          applySyncError(source.id, error);
+          applySyncError(source.id, error, source.url);
         }
       });
 
@@ -1341,6 +1506,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }));
   }, []);
 
+  const toggleRead = useCallback(
+    (id: string) => {
+      const target = dataRef.current.articles.find((article) => article.id === id);
+      if (!target) return;
+      markRead(id, target.readAt === null);
+    },
+    [markRead]
+  );
+
   const toggleSaved = useCallback((id: string) => {
     setData((current) => ({
       ...current,
@@ -1420,7 +1594,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const cutoff = Date.now() - Math.max(1, current.settings.retentionDays) * 86_400_000;
     const draftArticleIds = new Set(current.drafts.map((draft) => draft.articleId));
     const retained = current.articles.filter(
-      (article) => article.savedAt !== null || article.readAt === null || article.publishedAt >= cutoff || draftArticleIds.has(article.id)
+      (article) => article.savedAt !== null || article.readAt === null || articleAgeTimestamp(article) >= cutoff || draftArticleIds.has(article.id)
     );
     const removed = current.articles.length - retained.length;
     if (removed > 0) {
@@ -1445,8 +1619,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (inFlightSourcesRef.current.has(sourceId)) {
         return { added: 0, pagesFetched: 0, finished: false };
       }
+      const startedCursor = source.nextOlderPage;
+      const startedUrl = source.url;
+      const previousStatus = source.status === "syncing" ? "ok" : source.status;
 
-      const granted = await ensureHostAccess(source.nextOlderPage);
+      const granted = await ensureHostAccess(startedCursor);
       if (!granted) {
         notify({
           title: `Нет доступа к архиву «${source.name}»`,
@@ -1464,58 +1641,68 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         sources: current.sources.map((item) => (item.id === sourceId ? { ...item, status: "syncing" } : item)),
       }));
 
+      // Сбой загрузки архива не портит состояние самой ленты: возвращаем прежний статус и оставляем курсор.
+      const restoreStatus = () =>
+        setData((current) => ({
+          ...current,
+          sources: current.sources.map((item) =>
+            item.id === sourceId && item.status === "syncing" ? { ...item, status: previousStatus } : item
+          ),
+        }));
+
       try {
         const visited = new Set<string>([source.url]);
         const result = await syncOlderPages(source, dataRef.current.articles, visited);
-        if (result.articles.length > 0) {
-          setData((current) => {
-            const existingKeys = new Set(current.articles.flatMap((article) => articleDedupeKeys(article)));
-            const fresh: Article[] = [];
-            for (const article of result.articles) {
-              const keys = articleDedupeKeys(article);
-              if (keys.some((key) => existingKeys.has(key))) continue;
-              keys.forEach((key) => existingKeys.add(key));
-              fresh.push(article);
-            }
-            const nextArticles = [...current.articles, ...fresh];
-            return {
-              ...current,
-              articles: nextArticles,
-              sources: current.sources.map((item) =>
-                item.id === sourceId
-                  ? {
-                      ...item,
-                      status: "ok",
-                      lastError: null,
-                      lastSyncAt: Date.now(),
-                      articleCount: nextArticles.filter((a) => a.sourceId === sourceId).length,
-                      nextOlderPage: result.finished ? undefined : result.nextOlderPage ?? item.nextOlderPage,
-                    }
-                  : item
-              ),
-            };
-          });
-        } else {
-          setData((current) => ({
+
+        const latest = dataRef.current.sources.find((item) => item.id === sourceId);
+        if (!latest || latest.url !== startedUrl || latest.nextOlderPage !== startedCursor) {
+          // Источник изменён или удалён во время загрузки — результат не применяем.
+          restoreStatus();
+          return { added: 0, pagesFetched: 0, finished: false };
+        }
+
+        setData((current) => {
+          const existingKeys = new Set(current.articles.flatMap((article) => articleDedupeKeys(article)));
+          const fresh: Article[] = [];
+          for (const article of result.articles) {
+            const keys = articleDedupeKeys(article);
+            if (keys.some((key) => existingKeys.has(key))) continue;
+            keys.forEach((key) => existingKeys.add(key));
+            fresh.push(article);
+          }
+          const nextArticles = fresh.length > 0 ? [...current.articles, ...fresh] : current.articles;
+          return {
             ...current,
+            articles: nextArticles,
             sources: current.sources.map((item) =>
               item.id === sourceId
                 ? {
                     ...item,
-                    status: "ok",
-                    nextOlderPage: result.finished ? undefined : result.nextOlderPage ?? item.nextOlderPage,
+                    status: previousStatus,
+                    articleCount: nextArticles.filter((a) => a.sourceId === sourceId).length,
+                    // Курсор сдвигается только после успешно загруженных страниц; null — архив закончился.
+                    nextOlderPage: result.nextOlderPage ?? undefined,
                   }
                 : item
             ),
-          }));
-        }
+          };
+        });
+
         const addedCount = dataRef.current.articles.filter(
           (article) => article.fetchedAt >= startedAt && article.sourceId === sourceId
         ).length;
-        if (addedCount === 0) {
+        if (result.partialError) {
           notify({
-            title: `Больше старых публикаций нет`,
-            description: "Все доступные в архиве публикации уже загружены.",
+            title: `Архив «${source.name}» загружен частично`,
+            description: `${addedCount > 0 ? `Добавлено: ${pluralRu(addedCount, "старая публикация", "старые публикации", "старых публикаций")}. ` : ""}${result.partialError.message} Нажмите «Загрузить более старые публикации» ещё раз, чтобы продолжить.`,
+            variant: "warning",
+          });
+        } else if (addedCount === 0) {
+          notify({
+            title: result.finished ? "Больше старых публикаций нет" : "Новых старых публикаций не найдено",
+            description: result.finished
+              ? "Все доступные в архиве публикации уже загружены."
+              : "Эти страницы архива уже загружены ранее. Нажмите ещё раз, чтобы перейти дальше.",
             variant: "info",
           });
         } else {
@@ -1527,10 +1714,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
         return { added: addedCount, pagesFetched: result.pagesFetched, finished: result.finished };
       } catch (error) {
-        applySyncError(sourceId, error);
+        restoreStatus();
         notify({
           title: `Не удалось загрузить архив «${source.name}»`,
-          description: syncErrorMessage(error),
+          description: `${syncErrorMessage(error)} Ссылка на архив сохранена — можно повторить позже.`,
           variant: "error",
         });
         return { added: 0, pagesFetched: 0, finished: false };
@@ -1539,7 +1726,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setSyncingIds((current) => current.filter((entry) => entry !== sourceId));
       }
     },
-    [applySyncError, notify]
+    [notify]
   );
 
   const recordAIUsage = useCallback<StoreContextValue["recordAIUsage"]>(
@@ -1660,6 +1847,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         groqTestedModel: current.settings.groqTestedModel,
         ollamaLastTestedAt: current.settings.ollamaLastTestedAt,
         ollamaTestedModel: current.settings.ollamaTestedModel,
+        ollamaTestedBaseUrl: current.settings.ollamaTestedBaseUrl,
         geminiUsage: current.settings.geminiUsage,
         groqUsage: current.settings.groqUsage,
         ollamaUsage: current.settings.ollamaUsage,
@@ -1709,6 +1897,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       clearAllData,
       loadOlderArticles,
       markRead,
+      toggleRead,
       toggleSaved,
       markAllReadInView,
       markAllReadInSource,
@@ -1747,6 +1936,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       updateSource,
       loadOlderArticles,
       markRead,
+      toggleRead,
       toggleSaved,
       markAllReadInView,
       markAllReadInSource,

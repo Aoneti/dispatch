@@ -16,7 +16,7 @@ function Workspace() {
     purgeOldArticles,
     settings,
     articles,
-    markRead,
+    toggleRead,
     toggleSaved,
     hydrated,
     hasLocalCache,
@@ -153,11 +153,11 @@ function Workspace() {
         target?.tagName === "TEXTAREA" ||
         target?.tagName === "SELECT" ||
         target?.isContentEditable;
-      if (typing || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (typing || event.repeat || event.metaKey || event.ctrlKey || event.altKey) return;
       const key = event.key.toLowerCase();
       if (key === "r") {
         event.preventDefault();
-        markRead(article.id, article.readAt === null);
+        toggleRead(article.id);
       } else if (key === "s") {
         event.preventDefault();
         toggleSaved(article.id);
@@ -165,7 +165,7 @@ function Workspace() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [page, selectedArticleId, articles, markRead, toggleSaved]);
+  }, [page, selectedArticleId, articles, toggleRead, toggleSaved]);
 
   const splitLayout = page === "inbox" || page === "drafts";
   // Индикатор восстановления данных показываем только когда быстрого кэша нет

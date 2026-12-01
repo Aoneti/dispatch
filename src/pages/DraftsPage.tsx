@@ -62,7 +62,7 @@ export function DraftsPage({ selectedDraftId, onSelectDraft, onOpenInbox }: Draf
         <EmptyState
           icon={<FileText size={22} />}
           title="Черновиков пока нет"
-          description="Откройте любую новость и нажмите «Сгенерировать короткий пост» или «Сгенерировать расширенный пост». Готовый черновик появится здесь."
+          description="Откройте любую новость и нажмите «Сгенерировать короткий текст» или «Сгенерировать расширенный текст». Готовый черновик появится здесь."
           action={
             <Button variant="primary" size="md" onClick={onOpenInbox}>
               Перейти к новостям
@@ -93,7 +93,7 @@ export function DraftsPage({ selectedDraftId, onSelectDraft, onOpenInbox }: Draf
       window.setTimeout(() => setCopiedKey((curr) => (curr === kind ? null : curr)), 1_800);
       notify({
         title: withSourceLink ? "Скопировано со ссылкой на источник" : "Текст скопирован",
-        description: "Расширение ничего не публикует в X — вставьте текст вручную.",
+        description: "Расширение ничего не отправляет автоматически — вставьте текст в канал вручную.",
         variant: "success",
       });
     } else {
@@ -166,10 +166,7 @@ export function DraftsPage({ selectedDraftId, onSelectDraft, onOpenInbox }: Draf
                   </span>
                   {draft.edited && <span className="text-faint">· изменён</span>}
                   <span
-                    className={cn(
-                      "ml-auto shrink-0 font-mono text-[10.5px]",
-                      draft.format === "short" && length > 280 ? "text-amber" : "text-faint"
-                    )}
+                    className="ml-auto shrink-0 font-mono text-[10.5px] text-faint"
                   >
                     {length} симв.
                   </span>
@@ -289,7 +286,7 @@ export function DraftsPage({ selectedDraftId, onSelectDraft, onOpenInbox }: Draf
 
               <p className="text-[11px] text-faint">
                 Изменения сохраняются локально автоматически. Ссылка добавляется только по кнопке
-                «Копировать со ссылкой». Автопубликация в X отключена.
+                «Копировать со ссылкой». Автоматическая отправка в Telegram или другие сети не выполняется.
               </p>
             </div>
           </div>
@@ -346,26 +343,19 @@ function DraftEditorBox({
 }) {
   const count = charCount(draft.text);
   const isShort = draft.format === "short";
-  const overStandardLimit = count > 280;
-  const target = isShort ? 280 : 500;
 
   return (
     <div className="overflow-hidden rounded-[8px] border border-line bg-surface shadow-card">
       <div className="flex items-center justify-between gap-2 border-b border-line bg-surface-2/60 px-3.5 py-2.5">
         <span className="text-[12px] font-medium text-ink-soft">
-          {isShort ? "Текст короткого поста" : "Текст расширенного поста"}
+          {isShort ? "Короткая публикация" : "Расширенная публикация"}
         </span>
         <span
           data-testid="draft-char-count"
-          className={cn(
-            "inline-flex items-center gap-1 rounded-[4px] border px-2 py-0.5 font-mono text-[11px]",
-            isShort && overStandardLimit
-              ? "border-amber/35 bg-amber-soft text-amber"
-              : "border-line bg-surface text-ink-soft"
-          )}
+          title="Фактическое количество символов, включая переносы строк"
+          className="inline-flex items-center gap-1 rounded-[4px] border border-line bg-surface px-2 py-0.5 font-mono text-[11px] text-ink-soft"
         >
-          {isShort && overStandardLimit && <AlertTriangle size={11} />}
-          {count} / {isShort ? target : `~${target}`} симв.
+          {count} симв.
         </span>
       </div>
 
@@ -375,27 +365,9 @@ function DraftEditorBox({
         aria-label="Текст черновика"
         spellCheck
         rows={isShort ? 5 : 8}
-        placeholder="Введите или отредактируйте текст поста…"
+        placeholder="Введите или отредактируйте текст публикации…"
         className="block w-full resize-y border-0 bg-surface px-4 py-3.5 font-serif text-[16px] leading-[1.68] text-ink outline-none placeholder:text-faint focus:ring-0"
       />
-
-      {overStandardLimit && (
-        <div
-          className={cn(
-            "flex items-start gap-2 border-t px-3.5 py-2 text-[11.5px] leading-relaxed",
-            isShort
-              ? "border-amber/25 bg-amber-soft/55 text-amber"
-              : "border-line bg-surface-2/70 text-muted"
-          )}
-        >
-          {isShort && <AlertTriangle size={13} className="mt-0.5 shrink-0" />}
-          <span>
-            {isShort
-              ? `Длина ${count} симв. превышает стандартный лимит X (280 символов). Текст не обрезан автоматически — при необходимости сократите вручную.`
-              : `Длина ${count} симв. (выше стандартных 280 символов X — для публикации длинных постов может требоваться подписка X Premium). Текст не обрезается.`}
-          </span>
-        </div>
-      )}
 
       <div className="flex flex-wrap items-center gap-1.5 border-t border-line bg-surface-2/50 px-3 py-2.5">
         <Button variant="primary" size="sm" onClick={onSave} icon={<Save size={13} />}>

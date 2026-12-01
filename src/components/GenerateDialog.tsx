@@ -61,11 +61,11 @@ export function ProviderConsentDialog({
   const hasSavedKey = Boolean(savedKey);
   const effectiveKey = hasSavedKey ? savedKey : keyInput.trim();
   const formatButton =
-    format === "short" ? "Сгенерировать короткий пост" : "Сгенерировать расширенный пост";
+    format === "short" ? "Сгенерировать короткий текст" : "Сгенерировать расширенный текст";
   const formatDescription =
     format === "short"
-      ? `Будет выполнен один запрос в ${providerLabel} только для короткого поста (1–2 предложения, ~200–280 символов).`
-      : `Будет выполнен один запрос в ${providerLabel} только для расширенного поста (3–5 предложений, ~450–550 символов).`;
+      ? `Будет выполнен один запрос в ${providerLabel} только для короткой новостной публикации.`
+      : `Будет выполнен один запрос в ${providerLabel} только для расширенной новостной публикации.`;
 
   const handleContinue = () => {
     if (!hasSavedKey) {

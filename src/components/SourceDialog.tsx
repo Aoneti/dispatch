@@ -11,7 +11,7 @@ import type { ParsedFeed, Source } from "../lib/types";
 import { FeedError, loadFeedPreview } from "../lib/feeds";
 import { ensureHostAccess } from "../lib/permissions";
 import { useStore } from "../lib/store";
-import { domainOf, formatDate, isValidHttpUrl, normalizeUrl, pluralRu } from "../lib/utils";
+import { DATE_UNKNOWN_LABEL, domainOf, formatDate, isValidHttpUrl, normalizeUrl, pluralRu } from "../lib/utils";
 import { Badge, Button, Field, Input, Modal, Select } from "./ui";
 
 interface Props {
@@ -25,6 +25,12 @@ type ValidationState =
   | { state: "loading" }
   | { state: "success"; feed: ParsedFeed; format: "RSS" | "Atom" }
   | { state: "error"; message: string };
+
+function latestFeedDate(feed: ParsedFeed) {
+  const known = feed.items.filter((item) => !item.publishedAtUnknown && item.publishedAt > 0);
+  if (known.length === 0) return DATE_UNKNOWN_LABEL;
+  return formatDate(Math.max(...known.map((item) => item.publishedAt)));
+}
 
 export function SourceDialog({ open, onClose, source }: Props) {
   const { addSource, updateSource, refreshSource, notify, sources } = useStore();
@@ -127,10 +133,7 @@ export function SourceDialog({ open, onClose, source }: Props) {
         url: normalized,
         siteUrl,
         enabled,
-        status: urlChanged ? "unknown" : source.status,
-        lastError: urlChanged ? null : source.lastError,
-        etag: urlChanged ? undefined : source.etag,
-        lastModified: urlChanged ? undefined : source.lastModified,
+        // При смене адреса store сам сбрасывает ETag, Last-Modified, ссылку на архив, счётчики и ошибки прежней ленты.
       });
       notify({
         title: "Источник сохранён",
@@ -273,7 +276,7 @@ export function SourceDialog({ open, onClose, source }: Props) {
               {validation.feed.items[0] && (
                 <>
                   <span>·</span>
-                  <span>Свежая: {formatDate(validation.feed.items[0].publishedAt)}</span>
+                  <span>Свежая: {latestFeedDate(validation.feed)}</span>
                 </>
               )}
             </div>

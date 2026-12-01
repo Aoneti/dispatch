@@ -24,7 +24,8 @@ import {
  *
  * Редакторские правила, схема ответа и локальная валидация — общие с Gemini и Groq
  * (buildEditorialSystemPrompt / POST_JSON_SCHEMA / validatePostPayload).
- * Запросы отправляются только на loopback-адреса (127.0.0.1, localhost, [::1]).
+ * Запросы отправляются только на loopback-адреса, которые разрешены в host_permissions манифеста:
+ * http://127.0.0.1/* и http://localhost/* (любой порт). Список ниже обязан совпадать с манифестом.
  */
 
 /** Стартовые параметры генерации. num_predict (длина ответа) и num_ctx (окно контекста) — разные параметры. */
@@ -37,15 +38,31 @@ export const OLLAMA_GENERATION_OPTIONS = {
 /**
  * При num_ctx = 8192 в окно должны поместиться системные правила, статья и ответ (до 2048 токенов).
  * Если статья не помещается, Ollama молча отбрасывает начало запроса — то есть редакторские правила.
- * Поэтому текст статьи ограничивается заранее, а пользователь получает явное предупреждение.
+ * Поэтому объём текста статьи ограничен заранее, а пользователь предупреждается ДО генерации
+ * (см. getOllamaInputInfo) и повторно — в предупреждениях готового черновика.
  */
 export const OLLAMA_MAX_BODY_CHARS = 8_000;
+
+/** Объём исходного материала относительно поддерживаемого локальной моделью. */
+export function getOllamaInputInfo(article: Pick<Article, "contentText" | "excerpt">): {
+  chars: number;
+  limit: number;
+  exceeds: boolean;
+} {
+  const chars = Array.from((article.contentText || article.excerpt || "").trim()).length;
+  return { chars, limit: OLLAMA_MAX_BODY_CHARS, exceeds: chars > OLLAMA_MAX_BODY_CHARS };
+}
 
 const TAGS_TIMEOUT_MS = 8_000;
 const CHAT_TIMEOUT_MS = 300_000;
 const TEST_TIMEOUT_MS = 180_000;
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+/**
+ * Единственные адреса, доступные расширению по host_permissions манифеста
+ * («http://127.0.0.1/*», «http://localhost/*»). Не расширять без изменения манифеста.
+ * 0.0.0.0, [::1], https и любые внешние хосты намеренно не допускаются.
+ */
+const ALLOWED_OLLAMA_HOSTS = new Set(["127.0.0.1", "localhost"]);
 
 /** Модели, для которых сервер ответил, что параметр think не поддерживается. */
 const THINK_UNSUPPORTED_MODELS = new Set<string>();
@@ -86,9 +103,10 @@ function ollamaError(
 /* ------------------------------------------------------------------ */
 
 /**
- * Проверяет адрес сервера Ollama. Допускаются только loopback-хосты (127.0.0.1, localhost, [::1]),
- * без логина, пути и параметров. Возвращает нормализованный адрес вида http://127.0.0.1:11434
- * или null, если адрес недопустим — так редакционные материалы не уходят на произвольные серверы.
+ * Проверяет адрес сервера Ollama. Допускаются только http://127.0.0.1 и http://localhost (любой порт),
+ * без логина, пути и параметров: ровно то, что разрешено host_permissions манифеста.
+ * Возвращает нормализованный адрес вида http://127.0.0.1:11434 или null, если адрес недопустим —
+ * так редакционные материалы не уходят на произвольные серверы.
  */
 export function normalizeOllamaBaseUrl(raw: string): string | null {
   const trimmed = (raw || "").trim();
@@ -100,11 +118,12 @@ export function normalizeOllamaBaseUrl(raw: string): string | null {
   } catch {
     return null;
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  if (url.protocol !== "http:") return null;
   if (url.username || url.password) return null;
-  if (!LOOPBACK_HOSTS.has(url.hostname.toLowerCase())) return null;
+  const host = url.hostname.toLowerCase();
+  if (!ALLOWED_OLLAMA_HOSTS.has(host)) return null;
   if ((url.pathname && url.pathname !== "/") || url.search || url.hash) return null;
-  return `${url.protocol}//${url.hostname}:${url.port || OLLAMA_DEFAULT_PORT}`;
+  return `http://${host}:${url.port || OLLAMA_DEFAULT_PORT}`;
 }
 
 function requireBaseUrl(raw: string): string {
@@ -112,7 +131,7 @@ function requireBaseUrl(raw: string): string {
   if (!normalized) {
     throw ollamaError(
       "invalid_address",
-      "Недопустимый адрес Ollama. Разрешены только локальные адреса: 127.0.0.1, localhost или [::1] (например, http://127.0.0.1:11434). Текст статьи на другие серверы не отправляется."
+      "Недопустимый адрес Ollama. Разрешены только локальные адреса http://127.0.0.1 и http://localhost с любым портом (например, http://127.0.0.1:11434). Текст статьи на другие серверы не отправляется."
     );
   }
   return normalized;
@@ -655,15 +674,27 @@ export async function generateOllamaPost(
         "ollama"
       );
 
-      const warnings = bodyTruncated
-        ? [
-            ...validated.warnings,
-            `Статья длинная: в локальную модель переданы только первые ${OLLAMA_MAX_BODY_CHARS} символов (окно контекста ${OLLAMA_GENERATION_OPTIONS.num_ctx} токенов). Проверьте, что в посте не пропущены важные факты из конца текста.`,
-          ].slice(0, 8)
-        : validated.warnings;
+      const extraWarnings: string[] = [];
+      if (bodyTruncated) {
+        extraWarnings.push(
+          `Статья длинная (${bodyLength} симв.): в локальную модель передано только первые ${OLLAMA_MAX_BODY_CHARS} симв. (окно контекста ${OLLAMA_GENERATION_OPTIONS.num_ctx} токенов). Часть исходного материала могла быть недоступна модели, проверьте, что в тексте не пропущены важные факты из конца статьи.`
+        );
+      }
+      // Если запрос занял почти всё окно контекста, Ollama могла отбросить начало запроса (редакционные правила).
+      if (
+        typeof extracted.usage.inputTokens === "number" &&
+        extracted.usage.inputTokens >= OLLAMA_GENERATION_OPTIONS.num_ctx - 64
+      ) {
+        extraWarnings.push(
+          "Запрос почти полностью заполнил окно контекста модели: часть инструкций или статьи могла быть отброшена. Внимательно проверьте текст на соответствие редакционным правилам и фактам."
+        );
+      }
+      const warnings = [...extraWarnings, ...validated.warnings].slice(0, 8);
 
       return {
         ...validated,
+        // Часть статьи не была передана модели — публикацию нужно проверить перед использованием.
+        status: bodyTruncated && validated.status === "ok" ? "needs_review" : validated.status,
         warnings,
         provider: "ollama",
         format,

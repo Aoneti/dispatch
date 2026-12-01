@@ -21,6 +21,7 @@ import type { AIProvider, Article, Draft, DraftFormat } from "../lib/types";
 import { AI_PROVIDER_LABELS, GEMINI_MODEL } from "../lib/types";
 import { fetchArticlePage } from "../lib/feeds";
 import { AIProviderError, generateLongPost, generateShortPost, isOllamaAbort } from "../lib/ai";
+import { getOllamaInputInfo, OLLAMA_GENERATION_OPTIONS } from "../lib/ollama";
 import { ensureHostAccess } from "../lib/permissions";
 import { useStore } from "../lib/store";
 import {
@@ -34,14 +35,15 @@ import {
 } from "../components/ui";
 import { ProviderConsentDialog, ReplaceDraftDialog } from "../components/GenerateDialog";
 import {
+  articleDayLabel,
   charCount,
   cn,
+  compareArticlesByDate,
   domainOf,
   extractArticleFromHtml,
-  formatDate,
-  formatDayLabel,
+  formatArticleDate,
+  formatArticleTime,
   formatNumber,
-  formatTime,
   pluralRu,
   sanitizeHtml,
   uid,
@@ -143,9 +145,7 @@ export function InboxPage({
       }
       return true;
     });
-    return [...matches].sort((a, b) =>
-      sortOrder === "newest" ? b.publishedAt - a.publishedAt : a.publishedAt - b.publishedAt
-    );
+    return [...matches].sort((a, b) => compareArticlesByDate(a, b, sortOrder));
   }, [articles, search, sourceFilter, view, sortOrder]);
 
   useEffect(() => {
@@ -161,7 +161,7 @@ export function InboxPage({
   const grouped = useMemo(() => {
     const map = new Map<string, Article[]>();
     for (const article of visible) {
-      const day = formatDayLabel(article.publishedAt);
+      const day = articleDayLabel(article);
       const list = map.get(day);
       if (list) list.push(article);
       else map.set(day, [article]);
@@ -416,7 +416,7 @@ export function InboxPage({
                           <div className="flex items-center justify-between gap-2 text-[11.5px] text-muted">
                             <span className="truncate font-medium">{article.sourceName}</span>
                             <span className="shrink-0 font-mono text-[10.5px] text-faint">
-                              {formatTime(article.publishedAt)}
+                              {formatArticleTime(article)}
                             </span>
                           </div>
                           <div className="mt-1 flex items-start gap-1.5">
@@ -512,6 +512,7 @@ function ArticleReader({
     updateArticleExtraction,
     deleteArticle,
     markRead,
+    toggleRead,
     toggleSaved,
     notify,
     recordAIUsage,
@@ -536,14 +537,43 @@ function ArticleReader({
   } | null>(null);
   const [feedback, setFeedback] = useState<GenerationFeedback | null>(null);
 
-  // Автоматическое прочтение при реальном открытии статьи.
+  // Автоматическая отметка прочитанным срабатывает при открытии статьи (зависимость — id статьи, а не её статус).
+  // Любое изменение readAt после открытия (кнопка, клавиша R, массовое действие, отмена) считается решением
+  // пользователя: для этой статьи автоотметка в текущем сеансе больше не запускается, даже если вернуть её в непрочитанные.
+  const articleRef = useRef(article);
+  articleRef.current = article;
+  const manualReadRef = useRef<Set<string>>(new Set());
+  const autoTimerRef = useRef<number | null>(null);
+  const prevReadRef = useRef<{ id: string; readAt: number | null } | null>(null);
+
   useEffect(() => {
-    if (!article || article.readAt !== null || !settings.autoMarkRead) return;
+    const prev = prevReadRef.current;
+    prevReadRef.current = article ? { id: article.id, readAt: article.readAt } : null;
+    if (article && prev && prev.id === article.id && prev.readAt !== article.readAt) {
+      manualReadRef.current.add(article.id);
+      if (autoTimerRef.current !== null) {
+        window.clearTimeout(autoTimerRef.current);
+        autoTimerRef.current = null;
+      }
+    }
+  }, [article?.id, article?.readAt]);
+
+  useEffect(() => {
+    const id = article?.id;
+    if (!id || !settings.autoMarkRead || manualReadRef.current.has(id)) return;
+    if (articleRef.current?.readAt !== null) return;
     const timer = window.setTimeout(() => {
-      markRead(article.id, true);
+      autoTimerRef.current = null;
+      const latest = articleRef.current;
+      if (manualReadRef.current.has(id)) return;
+      if (latest && latest.id === id && latest.readAt === null) markRead(id, true);
     }, 1_000);
-    return () => window.clearTimeout(timer);
-  }, [article?.id, article?.readAt, settings.autoMarkRead, markRead]);
+    autoTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (autoTimerRef.current === timer) autoTimerRef.current = null;
+    };
+  }, [article?.id, settings.autoMarkRead, markRead]);
 
   useEffect(() => {
     setFeedback((prev) => (prev && article && prev.articleId === article.id ? prev : null));
@@ -561,8 +591,8 @@ function ArticleReader({
           </div>
           <h2 className="mt-3.5 font-serif text-[19px] font-semibold text-ink">Выберите новость</h2>
           <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted">
-            Откройте статью из списка слева, чтобы прочитать её и вручную сгенерировать короткий
-            или расширенный пост для X.
+            Откройте статью из списка слева, чтобы прочитать её и вручную подготовить короткую
+            или расширенную новостную публикацию в стиле Telegram-канала СМИ.
           </p>
         </div>
       </section>
@@ -584,6 +614,8 @@ function ArticleReader({
         ? settings.groqModel
         : GEMINI_MODEL;
   const activeProviderLabel = AI_PROVIDER_LABELS[activeProvider];
+  // Предупреждение до генерации: Ollama получает ограниченный объём текста статьи.
+  const ollamaInput = activeProvider === "ollama" ? getOllamaInputInfo(article) : null;
 
   // Единственная точка вызова AI-генерации — строго по клику пользователя и по зафиксированному snapshot.
   // Смена провайдера или модели в настройках во время запроса не влияет на уже запущенный запрос.
@@ -873,14 +905,14 @@ function ArticleReader({
         <span className="min-w-0 flex-1 truncate text-[12px] text-muted">
           <span className="font-medium text-ink-soft">{article.sourceName}</span>
           <span className="mx-1.5 text-line-strong">·</span>
-          <span>{formatDate(article.publishedAt)}</span>
+          <span>{formatArticleDate(article)}</span>
         </span>
 
         <div className="flex items-center gap-1">
           <IconButton
             label={isUnread ? "Отметить прочитанной" : "Вернуть в непрочитанные"}
             size="sm"
-            onClick={() => markRead(article.id, !isUnread)}
+            onClick={() => toggleRead(article.id)}
             className={isUnread ? "text-amber" : "text-moss"}
           >
             <CheckCheck size={14} />
@@ -947,7 +979,7 @@ function ArticleReader({
                 icon={<Sparkles size={14} />}
                 className="flex-1 sm:flex-initial"
               >
-                {isGeneratingShort ? "Генерация короткого…" : "Сгенерировать короткий пост"}
+                {isGeneratingShort ? "Генерация короткого…" : "Сгенерировать короткий текст"}
               </Button>
               <Button
                 variant="primary"
@@ -958,7 +990,7 @@ function ArticleReader({
                 icon={<Sparkles size={14} />}
                 className="flex-1 sm:flex-initial"
               >
-                {isGeneratingLong ? "Генерация расширенного…" : "Сгенерировать расширенный пост"}
+                {isGeneratingLong ? "Генерация расширенного…" : "Сгенерировать расширенный текст"}
               </Button>
               {generating?.provider === "ollama" && (
                 <Button
@@ -979,9 +1011,25 @@ function ArticleReader({
             )}
             <p className="mt-2 text-[11px] leading-relaxed text-muted">
               Каждый формат запрашивается отдельно через {activeProviderLabel} ({activeModel}).
-              Короткий — 1–2 предложения (~200–280 симв.), расширенный — 3–5 предложений (~450–550
-              симв.).
+              Короткий — суть новости в 1–2 небольших абзацах, расширенный — 2–4 абзаца с
+              дополнительными деталями из статьи. Публикация готовится как обычный текст для
+              Telegram-канала СМИ, отправка выполняется вручную.
             </p>
+            {ollamaInput?.exceeds && (
+              <div
+                role="status"
+                className="mt-2 flex items-start gap-2 rounded-[6px] border border-amber/35 bg-amber-soft/60 p-2.5 text-[11.5px] leading-relaxed text-ink-soft"
+              >
+                <AlertTriangle size={13} className="mt-0.5 shrink-0 text-amber" />
+                <span>
+                  Статья длинная: {formatNumber(ollamaInput.chars)} симв. Локальной модели Ollama
+                  передаётся только первые {formatNumber(ollamaInput.limit)} симв. (окно контекста{" "}
+                  {formatNumber(OLLAMA_GENERATION_OPTIONS.num_ctx)} токенов), поэтому часть
+                  исходного материала может быть ей недоступна. Проверьте готовый текст на
+                  пропущенные факты или выберите Gemini или Groq для длинных материалов.
+                </span>
+              </div>
+            )}
 
             {(existingShort || existingLong) && (
               <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-line pt-2.5">

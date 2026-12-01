@@ -20,11 +20,26 @@ import {
   StatusDot,
   Toggle,
 } from "../components/ui";
-import { cn, domainOf, formatRelative, pluralRu } from "../lib/utils";
+import { cn, domainOf, formatRelative, normalizeUrl, pluralRu } from "../lib/utils";
 
 interface SourcesProps {
   onAddSource: () => void;
   onEditSource: (source: Source) => void;
+}
+
+/** Кнопка загрузки архива показывается только при наличии реальной ссылки на следующую страницу. */
+function hasOlderPage(source: Source) {
+  return Boolean(source.nextOlderPage && normalizeUrl(source.nextOlderPage));
+}
+
+function formatClock(timestamp: number) {
+  return new Intl.DateTimeFormat("ru-RU", {
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(timestamp);
 }
 
 export function SourcesPage({ onAddSource, onEditSource }: SourcesProps) {
@@ -176,14 +191,28 @@ export function SourcesPage({ onAddSource, onEditSource }: SourcesProps) {
                           <span className="text-accent">{pluralRu(unread, "непрочитанная", "непрочитанные", "непрочитанных")}</span>
                         </>
                       )}
-                      {source.lastSyncAt && (
+                      <span className="text-line-strong">·</span>
+                      <span title="Последнее успешное обновление ленты">
+                        {source.lastSyncAt ? `Успешно: ${formatRelative(source.lastSyncAt)}` : "Успешных обновлений не было"}
+                      </span>
+                      {source.lastAttemptAt && source.lastAttemptAt !== source.lastSyncAt && (
                         <>
                           <span className="text-line-strong">·</span>
-                          <span>{formatRelative(source.lastSyncAt)}</span>
+                          <span title="Последняя попытка обновления, в том числе неудачная">
+                            Попытка: {formatRelative(source.lastAttemptAt)}
+                          </span>
+                        </>
+                      )}
+                      {!!source.crossDuplicatesSkipped && source.crossDuplicatesSkipped > 0 && (
+                        <>
+                          <span className="text-line-strong">·</span>
+                          <span title="Эти публикации уже есть в общей ленте из другого источника и не добавлялись повторно. Оригинал сохранён у источника, который получил его первым.">
+                            Дубли из других источников: {source.crossDuplicatesSkipped}
+                          </span>
                         </>
                       )}
                     </div>
-                    {source.enabled && source.status === "ok" && source.feedItemCount !== undefined && !source.nextOlderPage && (
+                    {source.enabled && source.status === "ok" && source.feedItemCount !== undefined && !hasOlderPage(source) && (
                       <p className="mt-1 text-[10.5px] text-faint">
                         Издатель отдаёт в ленту последние {pluralRu(source.feedItemCount, "публикацию", "публикации", "публикаций")}; доступ к более ранним публикациям через эту ленту не предоставлен.
                       </p>
@@ -191,7 +220,7 @@ export function SourcesPage({ onAddSource, onEditSource }: SourcesProps) {
                   </div>
 
                   <div className="ml-auto flex shrink-0 items-center gap-1">
-                    {source.nextOlderPage && (
+                    {hasOlderPage(source) && (
                       <IconButton
                         label={`Загрузить более старые публикации «${source.name}»`}
                         size="sm"
@@ -239,7 +268,34 @@ export function SourcesPage({ onAddSource, onEditSource }: SourcesProps) {
                 {source.status === "error" && source.lastError && (
                   <div className="flex items-start gap-2 border-t border-rose/15 bg-rose/[0.05] px-4 py-2 text-[11.5px] leading-relaxed text-rose">
                     <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                    <span>{source.lastError}</span>
+                    <div className="min-w-0 flex-1">
+                      <p>{source.lastError}</p>
+                      <p className="mt-0.5 text-[10.5px] text-rose/80">
+                        {count > 0
+                          ? `Ранее загруженные публикации сохранены (${pluralRu(count, "статья", "статьи", "статей")}).`
+                          : "Публикации из этой ленты ещё не загружались."}
+                        {source.consecutiveFailures && source.consecutiveFailures > 1
+                          ? ` Ошибок подряд: ${source.consecutiveFailures}.`
+                          : ""}
+                        {source.retryAfterAt && source.retryAfterAt > Date.now()
+                          ? ` Автоматически повторим после ${formatClock(source.retryAfterAt)}. Кнопка обновления работает без ожидания.`
+                          : source.enabled
+                            ? " Повторите вручную кнопкой обновления или дождитесь следующего автообновления."
+                            : ""}
+                      </p>
+                      {(source.lastDiagnostics || source.lastErrorAt) && (
+                        <details className="mt-1 text-[10.5px] text-rose/80">
+                          <summary className="cursor-pointer select-none hover:text-rose">Диагностика</summary>
+                          <ul className="mt-1 space-y-0.5 break-words font-mono">
+                            {source.lastErrorAt && <li>Время ошибки: {formatClock(source.lastErrorAt)}</li>}
+                            {source.lastErrorCode && <li>Тип: {source.lastErrorCode}</li>}
+                            {source.lastHttpStatus && <li>HTTP-статус: {source.lastHttpStatus}</li>}
+                            {source.lastDiagnostics && <li>{source.lastDiagnostics}</li>}
+                            <li>Адрес ленты: {source.url}</li>
+                          </ul>
+                        </details>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>

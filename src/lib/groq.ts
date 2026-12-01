@@ -12,6 +12,7 @@ import {
   buildEditorialUserPrompt,
   checkSourceSufficiency,
   parseJsonObjectText,
+  POST_JSON_SCHEMA,
   validatePostPayload,
 } from "./editorial";
 
@@ -200,50 +201,11 @@ function extractGroqRateLimitInfo(headers: Headers, apiMessage: string): {
 }
 
 /**
- * JSON Schema для Groq Structured Outputs (strict: true).
+ * JSON Schema для Groq Structured Outputs (strict: true) — общая схема Dispatch из editorial.ts.
  * Строго соответствует требованиям Groq: type="object", все 6 полей в required,
  * additionalProperties: false.
  */
-const GROQ_POST_JSON_SCHEMA = {
-  type: "object",
-  properties: {
-    status: {
-      type: "string",
-      enum: ["ok", "insufficient_source", "needs_review", "error"],
-    },
-    post: {
-      type: "string",
-    },
-    char_count: {
-      type: "integer",
-    },
-    key_facts: {
-      type: "array",
-      items: {
-        type: "string",
-      },
-    },
-    warnings: {
-      type: "array",
-      items: {
-        type: "string",
-      },
-    },
-    source_sufficiency: {
-      type: "string",
-      enum: ["sufficient", "partial", "insufficient"],
-    },
-  },
-  required: [
-    "status",
-    "post",
-    "char_count",
-    "key_facts",
-    "warnings",
-    "source_sufficiency",
-  ],
-  additionalProperties: false,
-} as const;
+const GROQ_POST_JSON_SCHEMA = POST_JSON_SCHEMA;
 
 function buildGroqResponseFormat(mode: StructuredOutputMode) {
   if (mode === "json_schema") {

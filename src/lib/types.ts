@@ -1,6 +1,6 @@
 export type PageKey = "inbox" | "sources" | "drafts" | "settings";
 
-export type AIProvider = "gemini" | "groq";
+export type AIProvider = "gemini" | "groq" | "ollama";
 
 export type GroqModelId = "openai/gpt-oss-120b" | "openai/gpt-oss-20b";
 
@@ -121,6 +121,10 @@ export interface Settings {
   privacyAcknowledged: boolean;
   /** Отдельное подтверждение передачи текста статьи в Groq. */
   groqPrivacyAcknowledged: boolean;
+  /** Адрес локального сервера Ollama (только loopback: 127.0.0.1, localhost, [::1]). Ключ не требуется. */
+  ollamaBaseUrl: string;
+  /** Имя выбранной установленной модели Ollama (пустая строка — модель ещё не выбрана). */
+  ollamaModel: string;
   /** Отмечать статью прочитанной при открытии (по умолчанию включено). */
   autoMarkRead: boolean;
   /** Включить ручную очистку старых прочитанных статей (по умолчанию выключено). */
@@ -135,9 +139,14 @@ export interface Settings {
   groqLastTestedAt: number | null;
   /** Идентификатор модели Groq, для которой успешно прошла последняя проверка соединения. */
   groqTestedModel: string | null;
+  /** Время последней успешной проверки подключения Ollama (включая Structured Outputs). */
+  ollamaLastTestedAt: number | null;
+  /** Модель Ollama, для которой успешно прошла последняя проверка. */
+  ollamaTestedModel: string | null;
   lastSyncAllAt: number | null;
   geminiUsage: AIUsageStats;
   groqUsage: AIUsageStats;
+  ollamaUsage: AIUsageStats;
 }
 
 export interface WorkspaceData {
@@ -206,11 +215,16 @@ export interface MassChangeUndo {
 export const AI_PROVIDER_LABELS: Record<AIProvider, string> = {
   gemini: "Google Gemini",
   groq: "Groq",
+  ollama: "Ollama (Local)",
 };
 
 export const GEMINI_MODEL = "gemini-3.1-flash-lite";
 export const GEMINI_ENDPOINT =
   "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent";
+
+/** Адрес локального сервера Ollama по умолчанию и порт по умолчанию. */
+export const OLLAMA_DEFAULT_URL = "http://127.0.0.1:11434";
+export const OLLAMA_DEFAULT_PORT = "11434";
 
 export const GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions";
 
@@ -266,6 +280,8 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: "light",
   privacyAcknowledged: false,
   groqPrivacyAcknowledged: false,
+  ollamaBaseUrl: OLLAMA_DEFAULT_URL,
+  ollamaModel: "",
   autoMarkRead: true,
   autoCleanupEnabled: false,
   retentionDays: 30,
@@ -273,9 +289,12 @@ export const DEFAULT_SETTINGS: Settings = {
   lastTestedAt: null,
   groqLastTestedAt: null,
   groqTestedModel: null,
+  ollamaLastTestedAt: null,
+  ollamaTestedModel: null,
   lastSyncAllAt: null,
   geminiUsage: { ...DEFAULT_AI_USAGE },
   groqUsage: { ...DEFAULT_AI_USAGE },
+  ollamaUsage: { ...DEFAULT_AI_USAGE },
 };
 
 /**

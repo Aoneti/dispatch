@@ -121,19 +121,35 @@ function SidebarContent({
         {(() => {
           const activeProvider = settings.activeProvider;
           const isGroq = activeProvider === "groq";
+          const isOllama = activeProvider === "ollama";
           const providerLabel = AI_PROVIDER_LABELS[activeProvider];
-          const activeModel = isGroq ? settings.groqModel : GEMINI_MODEL;
-          const hasKey = Boolean(isGroq ? settings.groqApiKey : settings.apiKey);
-          const isVerified = isGroq
+          const activeModel = isOllama
+            ? settings.ollamaModel || "модель не выбрана"
+            : isGroq
+              ? settings.groqModel
+              : GEMINI_MODEL;
+          // Ollama работает локально без ключа: «готовность» определяется выбранной моделью.
+          const hasKey = isOllama
+            ? Boolean(settings.ollamaModel)
+            : Boolean(isGroq ? settings.groqApiKey : settings.apiKey);
+          const isVerified = isOllama
             ? hasKey &&
-              settings.groqLastTestedAt !== null &&
-              settings.groqTestedModel === settings.groqModel
-            : hasKey && settings.lastTestedAt !== null;
+              settings.ollamaLastTestedAt !== null &&
+              settings.ollamaTestedModel === settings.ollamaModel
+            : isGroq
+              ? hasKey &&
+                settings.groqLastTestedAt !== null &&
+                settings.groqTestedModel === settings.groqModel
+              : hasKey && settings.lastTestedAt !== null;
           const statusTitle = isVerified
             ? `${providerLabel} · подключён`
             : hasKey
-              ? `${providerLabel} · ключ сохранён`
-              : `${providerLabel}: укажите ключ`;
+              ? isOllama
+                ? `${providerLabel} · модель выбрана`
+                : `${providerLabel} · ключ сохранён`
+              : isOllama
+                ? `${providerLabel}: выберите модель`
+                : `${providerLabel}: укажите ключ`;
           const dotTone = isVerified ? "ok" : hasKey ? "syncing" : "idle";
 
           return (

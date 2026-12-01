@@ -1,7 +1,8 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   ExternalLink,
@@ -11,6 +12,7 @@ import {
   Lock,
   Monitor,
   Moon,
+  RefreshCw,
   Save,
   Sun,
   Trash2,
@@ -19,9 +21,17 @@ import {
   Zap,
 } from "lucide-react";
 import type { AIProvider, AIUsageStats, GroqModelId, ThemeMode } from "../lib/types";
-import { AI_PROVIDER_LABELS, GEMINI_MODEL, GROQ_MODELS } from "../lib/types";
+import { AI_PROVIDER_LABELS, GEMINI_MODEL, GROQ_MODELS, OLLAMA_DEFAULT_URL } from "../lib/types";
 import type { AIErrorKind, StructuredOutputMode } from "../lib/ai";
 import { AIProviderError, errorKindBadgeLabel, testProviderConnection } from "../lib/ai";
+import type { OllamaModelInfo } from "../lib/ollama";
+import {
+  getExtensionOrigin,
+  listOllamaModels,
+  normalizeOllamaBaseUrl,
+  ollamaErrorBadgeLabel,
+  pickPreferredOllamaModel,
+} from "../lib/ollama";
 import { parseImportPayload, useStore } from "../lib/store";
 import {
   Badge,
@@ -118,6 +128,21 @@ export function SettingsPage() {
   const [groqTesting, setGroqTesting] = useState(false);
   const [groqTestState, setGroqTestState] = useState<TestState>({ kind: "idle" });
   const [removeGroqKeyOpen, setRemoveGroqKeyOpen] = useState(false);
+
+  // Состояния Ollama (локальный провайдер: без API-ключа, изолирован от Gemini и Groq)
+  const [ollamaUrlInput, setOllamaUrlInput] = useState(settings.ollamaBaseUrl);
+  const [ollamaUrlError, setOllamaUrlError] = useState<string | null>(null);
+  const [ollamaModels, setOllamaModels] = useState<OllamaModelInfo[] | null>(null);
+  const [ollamaLoadingModels, setOllamaLoadingModels] = useState(false);
+  const [ollamaListError, setOllamaListError] = useState<{
+    errorKind: AIErrorKind;
+    message: string;
+    technical?: string;
+  } | null>(null);
+  const [ollamaTesting, setOllamaTesting] = useState(false);
+  const [ollamaTestState, setOllamaTestState] = useState<TestState>({ kind: "idle" });
+  const ollamaBusyRef = useRef(false);
+  const extensionOrigin = getExtensionOrigin();
 
   // Данные и импорт
   const [clearDataOpen, setClearDataOpen] = useState(false);
@@ -267,6 +292,143 @@ export function SettingsPage() {
     }
   };
 
+  // Получение списка установленных моделей Ollama (GET /api/tags). Это не генерация и не отправка статей.
+  const refreshOllamaModels = async (baseUrl: string, explicit: boolean) => {
+    if (ollamaBusyRef.current) return;
+    ollamaBusyRef.current = true;
+    setOllamaLoadingModels(true);
+    try {
+      const models = await listOllamaModels(baseUrl);
+      setOllamaModels(models);
+      setOllamaListError(null);
+      if (!settings.ollamaModel && models.length > 0) {
+        // Модель ещё не выбиралась — предлагаем предпочтительную из реально установленных.
+        updateSettings({ ollamaModel: pickPreferredOllamaModel(models.map((m) => m.name)) });
+      }
+      if (explicit) {
+        notify({
+          title: "Список моделей обновлён",
+          description:
+            models.length > 0
+              ? `Установлено моделей Ollama: ${models.length}.`
+              : "Ollama запущена, но моделей нет. Скачайте модель командой «ollama pull …».",
+          variant: models.length > 0 ? "success" : "warning",
+        });
+      }
+    } catch (caught) {
+      const err =
+        caught instanceof AIProviderError
+          ? caught
+          : new AIProviderError("ollama", "unknown", "Не удалось получить список моделей Ollama.");
+      setOllamaModels(null);
+      setOllamaListError({
+        errorKind: err.kind,
+        message: err.message,
+        technical: err.technical,
+      });
+      if (explicit) {
+        notify({ title: "Не удалось получить список моделей", description: err.message, variant: "error" });
+      }
+    } finally {
+      ollamaBusyRef.current = false;
+      setOllamaLoadingModels(false);
+    }
+  };
+
+  // Список моделей подгружается при выборе Ollama активным провайдером (только запрос к localhost).
+  useEffect(() => {
+    if (settings.activeProvider === "ollama") {
+      void refreshOllamaModels(settings.ollamaBaseUrl, false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.activeProvider]);
+
+  const handleSaveOllamaUrl = () => {
+    const normalized = normalizeOllamaBaseUrl(ollamaUrlInput);
+    if (!normalized) {
+      setOllamaUrlError(
+        "Разрешены только локальные адреса: 127.0.0.1, localhost или [::1], например http://127.0.0.1:11434."
+      );
+      return;
+    }
+    setOllamaUrlError(null);
+    setOllamaUrlInput(normalized);
+    if (normalized !== settings.ollamaBaseUrl) {
+      updateSettings({
+        ollamaBaseUrl: normalized,
+        ollamaLastTestedAt: null,
+        ollamaTestedModel: null,
+      });
+      setOllamaTestState({ kind: "idle" });
+    }
+    void refreshOllamaModels(normalized, true);
+  };
+
+  const handleSelectOllamaModel = (nextModel: string) => {
+    updateSettings({ ollamaModel: nextModel, ollamaLastTestedAt: null, ollamaTestedModel: null });
+    setOllamaTestState({ kind: "idle" });
+  };
+
+  // Полная проверка Ollama: API, список моделей, наличие модели, тестовый /api/chat с JSON Schema и валидация.
+  // Выполняется только по нажатию кнопки.
+  const handleTestOllama = async () => {
+    if (ollamaTesting) return;
+    const baseUrl = normalizeOllamaBaseUrl(ollamaUrlInput) || settings.ollamaBaseUrl;
+    const targetModel = settings.ollamaModel;
+    setOllamaTesting(true);
+    setOllamaTestState({ kind: "idle" });
+    try {
+      const result = await testProviderConnection({
+        provider: "ollama",
+        apiKey: "",
+        model: targetModel,
+        baseUrl,
+      });
+      setOllamaTestState({
+        kind: "ok",
+        latencyMs: result.latencyMs,
+        model: targetModel,
+        structuredMode: result.structuredMode,
+      });
+      updateSettings({ ollamaLastTestedAt: Date.now(), ollamaTestedModel: targetModel });
+      setOllamaListError(null);
+      notify({
+        title: "Ollama подключена",
+        description: `Модель ${targetModel} вернула структурированный JSON за ${result.latencyMs} мс.`,
+        variant: "success",
+      });
+      void refreshOllamaModels(baseUrl, false);
+    } catch (caught) {
+      const err =
+        caught instanceof AIProviderError
+          ? caught
+          : new AIProviderError("ollama", "unknown", "Не удалось проверить подключение к Ollama.");
+      setOllamaTestState({
+        kind: "error",
+        errorKind: err.kind,
+        message: err.message,
+        technical: err.technical,
+      });
+      notify({ title: "Ошибка подключения к Ollama", description: err.message, variant: "error" });
+    } finally {
+      setOllamaTesting(false);
+    }
+  };
+
+  const handleCopyOrigin = async () => {
+    if (!extensionOrigin) return;
+    try {
+      await navigator.clipboard.writeText(extensionOrigin);
+      notify({ title: "Скопировано", description: extensionOrigin, variant: "success" });
+    } catch {
+      notify({
+        title: "Не удалось скопировать",
+        description: "Выделите значение вручную и скопируйте его.",
+        variant: "warning",
+      });
+    }
+  };
+
   const handleExport = () => {
     const json = exportWorkspace();
     const date = new Date().toISOString().slice(0, 10);
@@ -320,7 +482,48 @@ export function SettingsPage() {
     GROQ_MODELS.find((m) => m.id === settings.groqModel) || GROQ_MODELS[0];
 
   const activeProvider = settings.activeProvider;
-  const activeModelId = activeProvider === "groq" ? settings.groqModel : GEMINI_MODEL;
+  const activeModelId =
+    activeProvider === "ollama"
+      ? settings.ollamaModel || "модель не выбрана"
+      : activeProvider === "groq"
+        ? settings.groqModel
+        : GEMINI_MODEL;
+
+  const ollamaVerified =
+    Boolean(settings.ollamaModel) &&
+    ((settings.ollamaLastTestedAt !== null && settings.ollamaTestedModel === settings.ollamaModel) ||
+      (ollamaTestState.kind === "ok" && ollamaTestState.model === settings.ollamaModel));
+  const ollamaModelMissing =
+    ollamaModels !== null &&
+    Boolean(settings.ollamaModel) &&
+    !ollamaModels.some(
+      (m) =>
+        m.name === settings.ollamaModel ||
+        (!settings.ollamaModel.includes(":") && m.name === `${settings.ollamaModel}:latest`)
+    );
+
+  const describeOllamaModel = (model: OllamaModelInfo) => {
+    const extras = [
+      model.parameterSize,
+      typeof model.sizeBytes === "number" && model.sizeBytes > 0
+        ? `${(model.sizeBytes / 1024 ** 3).toFixed(1)} ГБ`
+        : null,
+    ].filter(Boolean);
+    return extras.length > 0 ? `${model.name} · ${extras.join(" · ")}` : model.name;
+  };
+
+  const renderOllamaStatusBadge = () => {
+    if (ollamaTestState.kind === "error") {
+      return <Badge tone="rose">{ollamaErrorBadgeLabel(ollamaTestState.errorKind)}</Badge>;
+    }
+    if (ollamaListError) {
+      return <Badge tone="rose">{ollamaErrorBadgeLabel(ollamaListError.errorKind)}</Badge>;
+    }
+    if (ollamaModelMissing) return <Badge tone="rose">Модель не найдена</Badge>;
+    if (ollamaVerified) return <Badge tone="moss">Подключён</Badge>;
+    if (settings.ollamaModel) return <Badge tone="amber">Модель выбрана</Badge>;
+    return <Badge tone="neutral">Модель не выбрана</Badge>;
+  };
 
   const dataSizeLabel = useMemo(() => {
     try {
@@ -359,7 +562,7 @@ export function SettingsPage() {
           Настройки
         </h1>
         <p className="mt-1 text-[12.5px] text-muted">
-          Выбор AI-провайдера, подключение Google Gemini и Groq, оформление, RSS и локальные данные.
+          Выбор AI-провайдера, подключение Google Gemini, Groq и локальной Ollama, оформление, RSS и локальные данные.
         </p>
       </div>
 
@@ -386,6 +589,7 @@ export function SettingsPage() {
             options={[
               { value: "gemini", label: "Google Gemini" },
               { value: "groq", label: "Groq" },
+              { value: "ollama", label: "Ollama (Local)" },
             ]}
           />
         </div>
@@ -876,6 +1080,319 @@ export function SettingsPage() {
           <UsageSummaryBlock
             label="Статистика использования Groq"
             usage={settings.groqUsage}
+          />
+        </div>
+      </section>
+
+      {/* Блок 3: Ollama (локальный провайдер) */}
+      <section className="overflow-hidden rounded-[8px] border border-line bg-surface shadow-card">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3 sm:px-5">
+          <div className="flex items-center gap-2">
+            <Cpu size={15} className="text-accent" />
+            <h2 className="text-[14px] font-semibold text-ink">Ollama (Local)</h2>
+            {activeProvider === "ollama" && <Badge tone="accent">Активный</Badge>}
+          </div>
+          {renderOllamaStatusBadge()}
+        </div>
+
+        <div className="space-y-4 px-4 py-4 sm:px-5">
+          <p className="text-[11.5px] leading-relaxed text-muted">
+            Локальные модели работают на вашем компьютере: API-ключ и согласие на передачу данных не
+            нужны, текст статьи не покидает устройство, а после скачивания модели интернет не
+            требуется. Модели вы устанавливаете самостоятельно через Ollama.
+          </p>
+
+          {/* Адрес сервера */}
+          <Field
+            label="Адрес сервера"
+            htmlFor="settings-ollama-url"
+            hint={
+              <>
+                По умолчанию <span className="font-mono text-[11px]">{OLLAMA_DEFAULT_URL}</span>.
+                Допустимы только локальные адреса: 127.0.0.1, localhost, [::1].
+              </>
+            }
+          >
+            <div className="flex flex-wrap gap-2">
+              <div className="min-w-[200px] flex-1">
+                <Input
+                  id="settings-ollama-url"
+                  value={ollamaUrlInput}
+                  onChange={(event) => {
+                    setOllamaUrlInput(event.target.value);
+                    setOllamaUrlError(null);
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") handleSaveOllamaUrl();
+                  }}
+                  placeholder={OLLAMA_DEFAULT_URL}
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="font-mono text-[12px]"
+                />
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleSaveOllamaUrl}
+                disabled={
+                  !ollamaUrlInput.trim() ||
+                  (normalizeOllamaBaseUrl(ollamaUrlInput) === settings.ollamaBaseUrl &&
+                    ollamaUrlInput.trim() === settings.ollamaBaseUrl)
+                }
+                icon={<Save size={13} />}
+              >
+                Сохранить адрес
+              </Button>
+              {ollamaUrlInput.trim() !== OLLAMA_DEFAULT_URL && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setOllamaUrlInput(OLLAMA_DEFAULT_URL);
+                    setOllamaUrlError(null);
+                  }}
+                >
+                  По умолчанию
+                </Button>
+              )}
+            </div>
+            {ollamaUrlError && (
+              <p className="mt-1.5 text-[11.5px] leading-relaxed text-rose">{ollamaUrlError}</p>
+            )}
+          </Field>
+
+          {/* Выбор модели */}
+          <Field
+            label="Модель"
+            htmlFor="settings-ollama-model"
+            hint={
+              <>
+                Текущая модель:{" "}
+                <span className="font-mono text-[11px] text-ink-soft">
+                  {settings.ollamaModel || "не выбрана"}
+                </span>
+                . Показываются реально установленные модели. Смена модели не переключает активный
+                провайдер и не запускает генерацию.
+              </>
+            }
+          >
+            <div className="flex flex-wrap gap-2">
+              <div className="min-w-[200px] flex-1">
+                <Select
+                  id="settings-ollama-model"
+                  value={settings.ollamaModel}
+                  onChange={(event) => handleSelectOllamaModel(event.target.value)}
+                  aria-label="Выбор модели Ollama"
+                >
+                  {!settings.ollamaModel && (
+                    <option value="">
+                      {ollamaModels && ollamaModels.length === 0
+                        ? "— нет установленных моделей —"
+                        : "— выберите модель —"}
+                    </option>
+                  )}
+                  {settings.ollamaModel && (ollamaModels === null || ollamaModelMissing) && (
+                    <option value={settings.ollamaModel}>
+                      {settings.ollamaModel}
+                      {ollamaModelMissing ? " (не найдена)" : ""}
+                    </option>
+                  )}
+                  {(ollamaModels || []).map((model) => (
+                    <option key={model.name} value={model.name}>
+                      {describeOllamaModel(model)}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={ollamaLoadingModels}
+                onClick={() => void refreshOllamaModels(settings.ollamaBaseUrl, true)}
+                icon={<RefreshCw size={13} />}
+              >
+                Обновить список моделей
+              </Button>
+            </div>
+          </Field>
+
+          {ollamaModelMissing && (
+            <div className="anim-rise flex items-start gap-2 rounded-[6px] border border-amber/35 bg-amber-soft/50 p-3 text-[12px]">
+              <AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber" />
+              <p className="leading-relaxed text-ink-soft">
+                Сохранённая модель <span className="font-mono">{settings.ollamaModel}</span> не
+                найдена среди установленных — возможно, её удалили. Выберите другую модель из списка
+                или установите её командой{" "}
+                <span className="font-mono">ollama pull {settings.ollamaModel}</span>. Dispatch не
+                скачивает модели автоматически.
+              </p>
+            </div>
+          )}
+
+          {ollamaListError && (
+            <div className="anim-rise flex items-start gap-2 rounded-[6px] border border-rose/30 bg-rose/[0.06] p-3 text-[12px]">
+              <XCircle size={15} className="mt-0.5 shrink-0 text-rose" />
+              <div className="min-w-0 flex-1">
+                <p className="font-medium text-ink">Не удалось получить список моделей</p>
+                <p className="mt-0.5 text-[11.5px] leading-relaxed text-ink-soft">
+                  {ollamaListError.message}
+                </p>
+                {ollamaListError.technical && (
+                  <p className="mt-1 break-words font-mono text-[10.5px] text-muted">
+                    {ollamaListError.technical}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Проверка подключения */}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={ollamaTesting}
+              disabled={!settings.ollamaModel}
+              onClick={() => void handleTestOllama()}
+              icon={<Zap size={13} />}
+            >
+              Проверить подключение
+            </Button>
+            {ollamaTesting && (
+              <span className="text-[11px] text-muted">
+                Идёт тестовый запрос — при первом запуске модель может загружаться в память…
+              </span>
+            )}
+            {settings.ollamaLastTestedAt &&
+              settings.ollamaTestedModel === settings.ollamaModel &&
+              ollamaTestState.kind === "idle" &&
+              !ollamaTesting && (
+                <span className="ml-auto text-[11px] text-faint">
+                  Проверено: {formatRelative(settings.ollamaLastTestedAt).toLowerCase()}
+                </span>
+              )}
+          </div>
+
+          {ollamaTestState.kind === "ok" && (
+            <div className="anim-rise flex items-start gap-2 rounded-[6px] border border-moss/30 bg-moss-soft/50 p-3 text-[12px]">
+              <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-moss" />
+              <div>
+                <p className="font-medium text-ink">Подключено</p>
+                <p className="mt-0.5 text-[11.5px] leading-relaxed text-muted">
+                  Ollama доступна, модель <span className="font-mono">{ollamaTestState.model}</span>{" "}
+                  установлена и вернула структурированный JSON (формат по JSON Schema), который
+                  прошёл разбор и проверку, за {ollamaTestState.latencyMs} мс.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {ollamaTestState.kind === "error" && (
+            <div className="anim-rise flex items-start gap-2 rounded-[6px] border border-rose/30 bg-rose/[0.06] p-3 text-[12px]">
+              <XCircle size={15} className="mt-0.5 shrink-0 text-rose" />
+              <div className="min-w-0 flex-1">
+                <p className="font-medium text-ink">
+                  Подключение к Ollama не удалось — {ollamaErrorBadgeLabel(ollamaTestState.errorKind)}
+                </p>
+                <p className="mt-0.5 text-[11.5px] leading-relaxed text-ink-soft">
+                  {ollamaTestState.message}
+                </p>
+                {ollamaTestState.technical && (
+                  <p className="mt-1 break-words font-mono text-[10.5px] text-muted">
+                    {ollamaTestState.technical}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Инструкция по OLLAMA_ORIGINS (Windows) */}
+          <details className="group rounded-[6px] border border-line bg-paper/65 p-3 text-[11.5px] leading-relaxed text-muted">
+            <summary className="cursor-pointer select-none font-medium text-ink-soft">
+              Как разрешить Dispatch доступ к Ollama (Windows)
+            </summary>
+            <div className="mt-2.5 space-y-2.5">
+              <p>
+                Ollama принимает запросы от расширения Chrome только если его адрес указан в
+                переменной среды <span className="font-mono">OLLAMA_ORIGINS</span>. Если проверка
+                подключения возвращает «Ошибка доступа» (HTTP 403), выполните шаги:
+              </p>
+              <ol className="list-decimal space-y-1.5 pl-5">
+                <li>
+                  Откройте <span className="font-mono">chrome://extensions</span>, найдите Dispatch
+                  и скопируйте его <strong>ID</strong>.
+                </li>
+                <li>
+                  Нажмите <span className="font-mono">Win + R</span>, введите{" "}
+                  <span className="font-mono">rundll32 sysdm.cpl,EditEnvironmentVariables</span> и
+                  нажмите Enter. В разделе «Переменные среды пользователя» создайте переменную{" "}
+                  <span className="font-mono">OLLAMA_ORIGINS</span> со значением:
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                    <code className="break-all rounded-[4px] border border-line bg-surface px-2 py-1 font-mono text-[11px] text-ink">
+                      {extensionOrigin || "chrome-extension://ID_РАСШИРЕНИЯ"}
+                    </code>
+                    {extensionOrigin && (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => void handleCopyOrigin()}
+                        icon={<Copy size={11} />}
+                      >
+                        Копировать
+                      </Button>
+                    )}
+                  </div>
+                  {!extensionOrigin && (
+                    <span className="mt-1 block text-faint">
+                      ID виден только внутри установленного расширения — подставьте скопированный
+                      ID вручную.
+                    </span>
+                  )}
+                </li>
+                <li>
+                  Если переменная <span className="font-mono">OLLAMA_ORIGINS</span> уже существует,
+                  не заменяйте её значение: добавьте новый адрес через запятую после уже
+                  существующих, например{" "}
+                  <span className="break-all font-mono">
+                    http://localhost:3000,chrome-extension://ID_РАСШИРЕНИЯ
+                  </span>
+                  .
+                </li>
+                <li>
+                  Полностью завершите Ollama: правый клик по значку Ollama в системном трее →{" "}
+                  <strong>Quit Ollama</strong>.
+                </li>
+                <li>Запустите Ollama заново, затем нажмите «Проверить подключение».</li>
+              </ol>
+              <p className="flex items-start gap-1.5 text-ink-soft">
+                <Lock size={12} className="mt-0.5 shrink-0 text-moss" />
+                <span>
+                  Не устанавливайте <span className="font-mono">OLLAMA_HOST=0.0.0.0</span>: сервер
+                  должен оставаться доступным только на этом компьютере.
+                </span>
+              </p>
+            </div>
+          </details>
+
+          <div className="space-y-1.5 rounded-[6px] border border-line bg-paper/65 p-3 text-[11.5px] leading-relaxed text-muted">
+            <p className="flex items-center gap-1.5 font-medium text-ink-soft">
+              <AlertTriangle size={13} className="shrink-0 text-amber" /> О локальной генерации
+            </p>
+            <p>
+              Для ответа используется структурированный вывод Ollama (JSON Schema) и параметры{" "}
+              <span className="font-mono">temperature 0.2</span>,{" "}
+              <span className="font-mono">num_ctx 8192</span>,{" "}
+              <span className="font-mono">num_predict 2048</span>; режим рассуждений (thinking)
+              отключён. Длинные статьи передаются модели не полностью (первые ~8 000 символов), о
+              чём Dispatch предупреждает в черновике. При ошибке автоматического переключения на
+              Gemini или Groq нет.
+            </p>
+          </div>
+
+          <UsageSummaryBlock
+            label="Статистика использования Ollama"
+            usage={settings.ollamaUsage}
           />
         </div>
       </section>

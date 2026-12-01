@@ -20,7 +20,7 @@ import {
 import type { AIProvider, Article, Draft, DraftFormat } from "../lib/types";
 import { AI_PROVIDER_LABELS, GEMINI_MODEL } from "../lib/types";
 import { fetchArticlePage } from "../lib/feeds";
-import { AIProviderError, generateLongPost, generateShortPost } from "../lib/ai";
+import { AIProviderError, generateLongPost, generateShortPost, isOllamaAbort } from "../lib/ai";
 import { ensureHostAccess } from "../lib/permissions";
 import { useStore } from "../lib/store";
 import {
@@ -64,6 +64,8 @@ interface GenerationSnapshot {
   provider: AIProvider;
   apiKey: string;
   model: string;
+  /** Адрес локального сервера — только для Ollama. */
+  baseUrl?: string;
   article: Article;
   format: DraftFormat;
 }
@@ -519,8 +521,13 @@ function ArticleReader({
   const [deleteOpen, setDeleteOpen] = useState(false);
 
   // Строгая блокировка параллельных и повторных AI-запросов.
-  const [generating, setGenerating] = useState<{ articleId: string; format: DraftFormat } | null>(null);
+  const [generating, setGenerating] = useState<{
+    articleId: string;
+    format: DraftFormat;
+    provider: AIProvider;
+  } | null>(null);
   const inFlightRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
 
   const [consentSnapshot, setConsentSnapshot] = useState<GenerationSnapshot | null>(null);
   const [replaceTarget, setReplaceTarget] = useState<{
@@ -570,7 +577,12 @@ function ArticleReader({
   const isGeneratingLong = generating?.articleId === article.id && generating.format === "long";
 
   const activeProvider = settings.activeProvider;
-  const activeModel = activeProvider === "groq" ? settings.groqModel : GEMINI_MODEL;
+  const activeModel =
+    activeProvider === "ollama"
+      ? settings.ollamaModel || "модель не выбрана"
+      : activeProvider === "groq"
+        ? settings.groqModel
+        : GEMINI_MODEL;
   const activeProviderLabel = AI_PROVIDER_LABELS[activeProvider];
 
   // Единственная точка вызова AI-генерации — строго по клику пользователя и по зафиксированному snapshot.
@@ -578,7 +590,13 @@ function ArticleReader({
   const executeGeneration = async (snapshot: GenerationSnapshot, replaceId?: string) => {
     if (inFlightRef.current) return;
     inFlightRef.current = true;
-    setGenerating({ articleId: snapshot.article.id, format: snapshot.format });
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setGenerating({
+      articleId: snapshot.article.id,
+      format: snapshot.format,
+      provider: snapshot.provider,
+    });
     setFeedback(null);
 
     try {
@@ -586,6 +604,8 @@ function ArticleReader({
         provider: snapshot.provider,
         apiKey: snapshot.apiKey,
         model: snapshot.model,
+        baseUrl: snapshot.baseUrl,
+        signal: controller.signal,
         article: snapshot.article,
       };
       const result =
@@ -649,6 +669,15 @@ function ArticleReader({
       });
       onOpenDraft(saved.id);
     } catch (caught) {
+      // Отмена пользователем — не ошибка провайдера: черновик не создаётся, статистика сбоев не меняется.
+      if (isOllamaAbort(caught)) {
+        notify({
+          title: "Генерация отменена",
+          description: "Запрос к Ollama остановлен. Черновик не создан.",
+          variant: "info",
+        });
+        return;
+      }
       const error =
         caught instanceof AIProviderError
           ? caught
@@ -682,6 +711,7 @@ function ArticleReader({
       });
     } finally {
       inFlightRef.current = false;
+      abortRef.current = null;
       setGenerating(null);
     }
   };
@@ -692,6 +722,36 @@ function ArticleReader({
     // Фиксируем snapshot настроек активного провайдера в момент нажатия кнопки.
     const provider = settings.activeProvider;
     const isGroq = provider === "groq";
+
+    // Ollama — локальный провайдер: без API-ключа и без передачи данных во внешний сервис.
+    // Если модель не выбрана, запрос не отправляется и автоматического переключения провайдера нет.
+    if (provider === "ollama") {
+      if (!settings.ollamaModel.trim()) {
+        notify({
+          title: "Не выбрана модель Ollama",
+          description: "Откройте «Настройки» → Ollama (Local), обновите список и выберите установленную модель.",
+          variant: "warning",
+        });
+        onOpenSettings();
+        return;
+      }
+      const ollamaSnapshot: GenerationSnapshot = {
+        provider,
+        apiKey: "",
+        model: settings.ollamaModel,
+        baseUrl: settings.ollamaBaseUrl,
+        article,
+        format,
+      };
+      const existingOllama = format === "short" ? existingShort : existingLong;
+      if (existingOllama) {
+        setReplaceTarget({ snapshot: ollamaSnapshot, draft: existingOllama });
+        return;
+      }
+      void executeGeneration(ollamaSnapshot);
+      return;
+    }
+
     const snapshot: GenerationSnapshot = {
       provider,
       apiKey: isGroq ? settings.groqApiKey : settings.apiKey,
@@ -900,7 +960,23 @@ function ArticleReader({
               >
                 {isGeneratingLong ? "Генерация расширенного…" : "Сгенерировать расширенный пост"}
               </Button>
+              {generating?.provider === "ollama" && (
+                <Button
+                  variant="ghost"
+                  size="md"
+                  onClick={() => abortRef.current?.abort()}
+                  icon={<X size={14} />}
+                >
+                  Отменить
+                </Button>
+              )}
             </div>
+            {generating?.provider === "ollama" && (
+              <p className="mt-2 text-[11px] leading-relaxed text-muted">
+                Локальная модель работает на вашем компьютере. Первый запрос может занять
+                несколько минут, пока модель загружается в память.
+              </p>
+            )}
             <p className="mt-2 text-[11px] leading-relaxed text-muted">
               Каждый формат запрашивается отдельно через {activeProviderLabel} ({activeModel}).
               Короткий — 1–2 предложения (~200–280 симв.), расширенный — 3–5 предложений (~450–550

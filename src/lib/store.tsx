@@ -45,8 +45,10 @@ import {
   LEGACY_SEED_ARTICLE_IDS,
   LEGACY_SEED_DRAFT_IDS,
   LEGACY_SEED_SOURCE_IDS,
+  OLLAMA_DEFAULT_URL,
   SCHEMA_VERSION,
 } from "./types";
+import { normalizeOllamaBaseUrl } from "./ollama";
 import { charCount, pluralRu, sanitizeHtml, uid } from "./utils";
 
 const WORKSPACE_KEY = "dispatch.workspace.v1";
@@ -173,7 +175,7 @@ function normalizeTheme(raw: unknown): ThemeMode {
 }
 
 function normalizeProvider(raw: unknown): AIProvider {
-  if (raw === "groq" || raw === "gemini") return raw;
+  if (raw === "groq" || raw === "gemini" || raw === "ollama") return raw;
   return "gemini";
 }
 
@@ -312,8 +314,10 @@ export function migrateWorkspaceData(
 
     // Старые черновики были созданы через Google Gemini — сохраняем обратную совместимость.
     const draftProvider: AIProvider =
-      item.provider === "groq" || item.provider === "gemini" ? item.provider : "gemini";
-    if (item.provider !== "groq" && item.provider !== "gemini") {
+      item.provider === "groq" || item.provider === "gemini" || item.provider === "ollama"
+        ? item.provider
+        : "gemini";
+    if (item.provider !== draftProvider) {
       migrated = true;
     }
 
@@ -399,6 +403,13 @@ export function migrateWorkspaceData(
     theme: normalizeTheme(rawSettings.theme),
     privacyAcknowledged: Boolean(rawSettings.privacyAcknowledged),
     groqPrivacyAcknowledged: Boolean(rawSettings.groqPrivacyAcknowledged),
+    // Адрес Ollama проходит проверку loopback и при импорте: чужой адрес заменяется адресом по умолчанию.
+    ollamaBaseUrl:
+      (typeof rawSettings.ollamaBaseUrl === "string"
+        ? normalizeOllamaBaseUrl(rawSettings.ollamaBaseUrl)
+        : null) || OLLAMA_DEFAULT_URL,
+    ollamaModel:
+      typeof rawSettings.ollamaModel === "string" ? rawSettings.ollamaModel.trim().slice(0, 200) : "",
     autoMarkRead: rawSettings.autoMarkRead !== false,
     autoCleanupEnabled: rawSettings.autoCleanupEnabled === true,
     retentionDays:
@@ -414,9 +425,14 @@ export function migrateWorkspaceData(
       typeof rawSettings.groqLastTestedAt === "number" ? rawSettings.groqLastTestedAt : null,
     groqTestedModel:
       typeof rawSettings.groqTestedModel === "string" ? rawSettings.groqTestedModel : null,
+    ollamaLastTestedAt:
+      typeof rawSettings.ollamaLastTestedAt === "number" ? rawSettings.ollamaLastTestedAt : null,
+    ollamaTestedModel:
+      typeof rawSettings.ollamaTestedModel === "string" ? rawSettings.ollamaTestedModel : null,
     lastSyncAllAt: typeof rawSettings.lastSyncAllAt === "number" ? rawSettings.lastSyncAllAt : null,
     geminiUsage: normalizeUsageStats(rawSettings.geminiUsage),
     groqUsage: normalizeUsageStats(rawSettings.groqUsage),
+    ollamaUsage: normalizeUsageStats(rawSettings.ollamaUsage),
   };
 
   if (rawSettings.model && rawSettings.model !== GEMINI_MODEL) {
@@ -844,6 +860,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           ...patch,
           model: GEMINI_MODEL,
           groqModel: nextGroqModel,
+          // Адрес Ollama принимается только если это loopback-адрес.
+          ollamaBaseUrl:
+            patch.ollamaBaseUrl !== undefined
+              ? normalizeOllamaBaseUrl(patch.ollamaBaseUrl) || current.settings.ollamaBaseUrl
+              : current.settings.ollamaBaseUrl,
         },
       };
     });
@@ -1524,7 +1545,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const recordAIUsage = useCallback<StoreContextValue["recordAIUsage"]>(
     (provider, stats) => {
       setData((current) => {
-        const key = provider === "groq" ? "groqUsage" : "geminiUsage";
+        const key =
+          provider === "ollama" ? "ollamaUsage" : provider === "groq" ? "groqUsage" : "geminiUsage";
         const usage = current.settings[key];
         const next: AIUsageStats = { ...usage };
         next.requests += 1;
@@ -1627,6 +1649,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         theme: current.settings.theme,
         privacyAcknowledged: current.settings.privacyAcknowledged,
         groqPrivacyAcknowledged: current.settings.groqPrivacyAcknowledged,
+        ollamaBaseUrl: current.settings.ollamaBaseUrl,
+        ollamaModel: current.settings.ollamaModel,
         autoMarkRead: current.settings.autoMarkRead,
         autoCleanupEnabled: current.settings.autoCleanupEnabled,
         retentionDays: current.settings.retentionDays,
@@ -1634,8 +1658,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         lastTestedAt: current.settings.lastTestedAt,
         groqLastTestedAt: current.settings.groqLastTestedAt,
         groqTestedModel: current.settings.groqTestedModel,
+        ollamaLastTestedAt: current.settings.ollamaLastTestedAt,
+        ollamaTestedModel: current.settings.ollamaTestedModel,
         geminiUsage: current.settings.geminiUsage,
         groqUsage: current.settings.groqUsage,
+        ollamaUsage: current.settings.ollamaUsage,
       },
     }));
     notify({

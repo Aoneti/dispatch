@@ -16,6 +16,12 @@ export type AIErrorKind =
   | "blocked"
   | "recitation"
   | "max_tokens"
+  /** Локальный сервер (Ollama) недоступен: не запущен, неверный порт или заблокирован CORS. */
+  | "unreachable"
+  /** Адрес локального сервера не прошёл проверку (разрешены только loopback-адреса). */
+  | "invalid_address"
+  /** Сервер ответил ошибкой при генерации (нехватка памяти, сбой загрузки модели и т. п.). */
+  | "generation"
   | "unknown";
 
 export interface AIErrorOptions {
@@ -89,6 +95,12 @@ export function errorKindBadgeLabel(kind: AIErrorKind): string {
       return "Лимит токенов";
     case "invalid_response":
       return "Некорректный ответ";
+    case "unreachable":
+      return "Сервер недоступен";
+    case "invalid_address":
+      return "Неверный адрес";
+    case "generation":
+      return "Ошибка генерации";
     default:
       return "Ошибка подключения";
   }
@@ -108,6 +120,8 @@ export interface ConnectionTestResult {
   latencyMs: number;
   usage: TokenUsage;
   structuredMode?: StructuredOutputMode;
+  /** Список реально установленных моделей (заполняется локальными провайдерами, например Ollama). */
+  installedModels?: string[];
 }
 
 export interface GeneratePostResult extends AIPostPayload {
@@ -123,8 +137,54 @@ export interface GeneratePostResult extends AIPostPayload {
 export const MIN_SOURCE_LENGTH = 180;
 
 /**
+ * Единая JSON Schema редакторского ответа (стандартный JSON Schema, все 6 полей обязательны,
+ * additionalProperties: false). Используется Groq (response_format.json_schema, strict: true)
+ * и Ollama (параметр format в /api/chat). Локальная проверка validatePostPayload() обязательна всегда.
+ */
+export const POST_JSON_SCHEMA = {
+  type: "object",
+  properties: {
+    status: {
+      type: "string",
+      enum: ["ok", "insufficient_source", "needs_review", "error"],
+    },
+    post: {
+      type: "string",
+    },
+    char_count: {
+      type: "integer",
+    },
+    key_facts: {
+      type: "array",
+      items: {
+        type: "string",
+      },
+    },
+    warnings: {
+      type: "array",
+      items: {
+        type: "string",
+      },
+    },
+    source_sufficiency: {
+      type: "string",
+      enum: ["sufficient", "partial", "insufficient"],
+    },
+  },
+  required: [
+    "status",
+    "post",
+    "char_count",
+    "key_facts",
+    "warnings",
+    "source_sufficiency",
+  ],
+  additionalProperties: false,
+} as const;
+
+/**
  * Единый редакторский системный промпт Dispatch.
- * Используется одинаково для Google Gemini и Groq, чтобы требования к точности фактов,
+ * Используется одинаково для Google Gemini, Groq и Ollama, чтобы требования к точности фактов,
  * атрибуции и стилю не зависели от выбранного AI-провайдера.
  */
 export function buildEditorialSystemPrompt(format: DraftFormat): string {

@@ -162,7 +162,7 @@ export function DraftsPage({ selectedDraftId, onSelectDraft, onOpenInbox }: Draf
                 <div className="mt-1.5 flex items-center gap-2 text-[11px] text-muted">
                   <span className="truncate">{draft.sourceName}</span>
                   <span className="shrink-0 font-mono text-[10px] text-faint">
-                    · {draft.provider === "groq" ? "Groq" : "Gemini"}
+                    · {draft.provider === "groq" ? "Groq" : draft.provider === "ollama" ? "Ollama" : "Gemini"}
                   </span>
                   {draft.edited && <span className="text-faint">· изменён</span>}
                   <span
